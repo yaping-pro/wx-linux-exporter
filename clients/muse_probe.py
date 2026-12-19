@@ -48,61 +48,60 @@ except ImportError:
             fetch_export,
         )
     except ImportError:
-        pass
-    DEFAULT_ENDPOINT = "http://127.0.0.1:8765/api/wechat/export"
-    DEFAULT_TOKEN = ""
+        DEFAULT_ENDPOINT = "http://127.0.0.1:8765/api/wechat/export"
+        DEFAULT_TOKEN = ""
 
-    def derive_base_url(export_url: str) -> str:  # type: ignore
-        if not export_url:
+        def derive_base_url(export_url: str) -> str:  # type: ignore
+            if not export_url:
+                return ""
+            try:
+                parsed = urllib.parse.urlparse(export_url)
+                if parsed.scheme and parsed.netloc:
+                    return f"{parsed.scheme}://{parsed.netloc}"
+            except Exception:
+                pass
             return ""
-        try:
-            parsed = urllib.parse.urlparse(export_url)
-            if parsed.scheme and parsed.netloc:
-                return f"{parsed.scheme}://{parsed.netloc}"
-        except Exception:
-            pass
-        return ""
 
-    def fetch_export(  # type: ignore
-        endpoint: str,
-        token: str = "",
-        watermark: Optional[str] = None,
-        timeout: int = 15,
-        media: str = "all",
-        media_chats: str = "",
-        ocr: str = "head",
-    ) -> Tuple[int, Optional[Dict[str, Any]], Optional[str]]:
-        url = endpoint
-        parsed = urllib.parse.urlparse(endpoint)
-        query = urllib.parse.parse_qs(parsed.query)
-        if watermark:
-            query["since"] = [watermark]
-        if media:
-            query["media"] = [media]
-        if media_chats:
-            query["media_chats"] = [media_chats]
-        if ocr:
-            query["ocr"] = [ocr]
-        url = urllib.parse.urlunparse(
-            parsed._replace(
-                query=urllib.parse.urlencode(query, doseq=True)
+        def fetch_export(  # type: ignore
+            endpoint: str,
+            token: str = "",
+            watermark: Optional[str] = None,
+            timeout: int = 15,
+            media: str = "all",
+            media_chats: str = "",
+            ocr: str = "head",
+        ) -> Tuple[int, Optional[Dict[str, Any]], Optional[str]]:
+            url = endpoint
+            parsed = urllib.parse.urlparse(endpoint)
+            query = urllib.parse.parse_qs(parsed.query)
+            if watermark:
+                query["since"] = [watermark]
+            if media:
+                query["media"] = [media]
+            if media_chats:
+                query["media_chats"] = [media_chats]
+            if ocr:
+                query["ocr"] = [ocr]
+            url = urllib.parse.urlunparse(
+                parsed._replace(
+                    query=urllib.parse.urlencode(query, doseq=True)
+                )
             )
-        )
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "wx-linux-exporter-muse-probe/1.0"},
-        )
-        if token:
-            req.add_header("Authorization", f"Bearer {token}")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                status = resp.getcode()
-                body = resp.read().decode("utf-8", "replace")
-                return status, json.loads(body), None
-        except urllib.error.HTTPError as e:
-            return e.code, None, f"HTTPError {e.code}"
-        except Exception as e:
-            return 0, None, f"{type(e).__name__}: {e}"
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "wx-linux-exporter-muse-probe/1.0"},
+            )
+            if token:
+                req.add_header("Authorization", f"Bearer {token}")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    status = resp.getcode()
+                    body = resp.read().decode("utf-8", "replace")
+                    return status, json.loads(body), None
+            except urllib.error.HTTPError as e:
+                return e.code, None, f"HTTPError {e.code}"
+            except Exception as e:
+                return 0, None, f"{type(e).__name__}: {e}"
 
 
 def mask_sensitive_digits(text: str) -> str:
@@ -177,6 +176,53 @@ def resolve_ocr_enabled_policy(
     return True, "default (enabled)"
 
 
+def _collect_audit_stats(
+    images: List[Tuple[str, Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Collect aggregate image/OCR/anchor metrics and up to 5 samples."""
+    required_anchor_keys = ("chat_id", "chat_name", "local_id", "ts", "sender")
+    stats: Dict[str, Any] = {
+        "text_non_empty": 0,
+        "has_media": 0,
+        "valid_url": 0,
+        "anchor_complete": 0,
+        "chat_name_diff": 0,
+        "ocr_status_counts": {},
+        "samples": [],
+    }
+    ocr_counts = stats["ocr_status_counts"]
+
+    for chat_id, msg in images:
+        text = msg.get("text", "")
+        if text and text.strip():
+            stats["text_non_empty"] += 1
+
+        media = msg.get("media")
+        if isinstance(media, dict) and media:
+            stats["has_media"] += 1
+            if media.get("url"):
+                stats["valid_url"] += 1
+
+            ocr = media.get("ocr")
+            st = ocr.get("status", "unknown") if isinstance(ocr, dict) else "missing"
+            ocr_counts[st] = ocr_counts.get(st, 0) + 1
+
+            anchor = media.get("anchor")
+            if isinstance(anchor, dict):
+                if all(anchor.get(k) is not None for k in required_anchor_keys):
+                    stats["anchor_complete"] += 1
+                c_name, c_id = anchor.get("chat_name"), anchor.get("chat_id")
+                if c_name and c_id and c_name != c_id:
+                    stats["chat_name_diff"] += 1
+        else:
+            ocr_counts["no_media"] = ocr_counts.get("no_media", 0) + 1
+
+        if len(stats["samples"]) < 5:
+            stats["samples"].append({"chat_id": chat_id, "msg": msg})
+
+    return stats
+
+
 def run_audit(
     data: Dict[str, Any],
     ocr_enabled: bool = True,
@@ -189,164 +235,84 @@ def run_audit(
     )
     total_images = len(images)
 
-    lines: List[str] = []
-    lines.append("=== WeChat Image Media Enrichment Audit ===")
-    lines.append(f"Total Image Messages Detected: {total_images}")
-    ocr_state_label = "enabled" if ocr_enabled else "disabled"
-    lines.append(
-        f"OCR Policy Basis: {ocr_state_label} (source: {ocr_source})"
-    )
+    lines: List[str] = [
+        "=== WeChat Image Media Enrichment Audit ===",
+        f"Total Image Messages Detected: {total_images}",
+        f"OCR Policy Basis: {'enabled' if ocr_enabled else 'disabled'} (source: {ocr_source})",
+    ]
 
     if total_images == 0:
         lines.append("No image messages found in dataset.")
         lines.append("AUDIT: PASS (0 images)")
         return True, "\n".join(lines)
 
-    text_non_empty_count = 0
-    has_media_count = 0
-    valid_url_count = 0
-    ocr_status_counts: Dict[str, int] = {}
-    anchor_complete_count = 0
-    chat_name_diff_count = 0
-
-    required_anchor_keys = (
-        "chat_id", "chat_name", "local_id", "ts", "sender"
-    )
-
-    samples: List[Dict[str, Any]] = []
-
-    for chat_id, msg in images:
-        text = msg.get("text", "")
-        if text and text.strip():
-            text_non_empty_count += 1
-
-        media = msg.get("media")
-        if isinstance(media, dict) and media:
-            has_media_count += 1
-            if media.get("url"):
-                valid_url_count += 1
-
-            ocr = media.get("ocr")
-            if isinstance(ocr, dict):
-                st = ocr.get("status", "unknown")
-            else:
-                st = "missing"
-            ocr_status_counts[st] = ocr_status_counts.get(st, 0) + 1
-
-            anchor = media.get("anchor")
-            if isinstance(anchor, dict):
-                if all(
-                    anchor.get(k) is not None for k in required_anchor_keys
-                ):
-                    anchor_complete_count += 1
-                c_name = anchor.get("chat_name")
-                c_id = anchor.get("chat_id")
-                if c_name and c_id and c_name != c_id:
-                    chat_name_diff_count += 1
-        else:
-            ocr_status_counts["no_media"] = (
-                ocr_status_counts.get("no_media", 0) + 1
-            )
-
-        if len(samples) < 5:
-            samples.append({
-                "chat_id": chat_id,
-                "msg": msg,
-            })
+    stats = _collect_audit_stats(images)
+    text_non_empty_count = stats["text_non_empty"]
+    has_media_count = stats["has_media"]
+    valid_url_count = stats["valid_url"]
+    anchor_complete_count = stats["anchor_complete"]
+    chat_name_diff_count = stats["chat_name_diff"]
+    ocr_status_counts = stats["ocr_status_counts"]
 
     text_rate = (text_non_empty_count / total_images) * 100.0
     media_rate = (has_media_count / total_images) * 100.0
     url_rate = (valid_url_count / total_images) * 100.0
-    ready_empty_count = (
-        ocr_status_counts.get("ready", 0) + ocr_status_counts.get("empty", 0)
-    )
-    ready_empty_rate = (ready_empty_count / total_images) * 100.0
+    ready_empty_rate = (
+        (ocr_status_counts.get("ready", 0) + ocr_status_counts.get("empty", 0))
+        / total_images
+    ) * 100.0
+    anchor_rate = (anchor_complete_count / has_media_count * 100.0) if has_media_count > 0 else 0.0
+    chat_name_rate = (chat_name_diff_count / has_media_count * 100.0) if has_media_count > 0 else 0.0
 
-    if has_media_count > 0:
-        anchor_rate = (anchor_complete_count / has_media_count) * 100.0
-        chat_name_rate = (chat_name_diff_count / has_media_count) * 100.0
-    else:
-        anchor_rate = 0.0
-        chat_name_rate = 0.0
-
-    lines.append("")
-    lines.append(f"{'Metric':<36} | {'Count':<8} | {'Ratio':<10}")
-    lines.append("-" * 60)
-    lines.append(f"{'Total Images':<36} | {total_images:<8} | 100.0%")
-    if ocr_enabled:
-        lines.append(
-            f"{'Text Non-empty':<36} | {text_non_empty_count:<8} | "
-            f"{text_rate:.1f}%"
-        )
-    else:
-        lines.append(
-            f"{'Text Non-empty (OCR disabled)':<36} | "
-            f"{text_non_empty_count:<8} | n/a"
-        )
-    lines.append(
-        f"{'Media Object Present':<36} | {has_media_count:<8} | "
-        f"{media_rate:.1f}%"
-    )
-    lines.append(
-        f"{'Media URL Resolvable':<36} | {valid_url_count:<8} | "
-        f"{url_rate:.1f}%"
-    )
-    lines.append(
-        f"{'Anchor Complete (5 fields)':<36} | {anchor_complete_count:<8} | "
-        f"{anchor_rate:.1f}%"
-    )
-    lines.append(
-        f"{'Chat Name Resolved (!= chat_id)':<36} | "
-        f"{chat_name_diff_count:<8} | {chat_name_rate:.1f}%"
-    )
-
-    lines.append("")
-    lines.append("OCR Status Distribution:")
+    lines.extend([
+        "",
+        f"{'Metric':<36} | {'Count':<8} | {'Ratio':<10}",
+        "-" * 60,
+        f"{'Total Images':<36} | {total_images:<8} | 100.0%",
+        (
+            f"{'Text Non-empty':<36} | {text_non_empty_count:<8} | {text_rate:.1f}%"
+            if ocr_enabled
+            else f"{'Text Non-empty (OCR disabled)':<36} | {text_non_empty_count:<8} | n/a"
+        ),
+        f"{'Media Object Present':<36} | {has_media_count:<8} | {media_rate:.1f}%",
+        f"{'Media URL Resolvable':<36} | {valid_url_count:<8} | {url_rate:.1f}%",
+        f"{'Anchor Complete (5 fields)':<36} | {anchor_complete_count:<8} | {anchor_rate:.1f}%",
+        f"{'Chat Name Resolved (!= chat_id)':<36} | {chat_name_diff_count:<8} | {chat_name_rate:.1f}%",
+        "",
+        "OCR Status Distribution:",
+    ])
     for status, count in sorted(ocr_status_counts.items()):
-        ratio = (count / total_images) * 100.0
-        lines.append(f"  - {status:<15}: {count:<6} ({ratio:.1f}%)")
+        lines.append(f"  - {status:<15}: {count:<6} ({(count / total_images) * 100.0:.1f}%)")
 
-    lines.append("")
-    lines.append("Sample Images (up to 5, masked):")
-    lines.append(
-        f"{'#':<3} | {'Chat Name':<20} | {'Timestamp':<24} | "
-        f"{'OCR Preview (≤80 chars)':<40}"
-    )
-    lines.append("-" * 92)
-    for idx, s in enumerate(samples, 1):
+    lines.extend([
+        "",
+        "Sample Images (up to 5, masked):",
+        f"{'#':<3} | {'Chat Name':<20} | {'Timestamp':<24} | {'OCR Preview (≤80 chars)':<40}",
+        "-" * 92,
+    ])
+    for idx, s in enumerate(stats["samples"], 1):
         msg = s["msg"]
         media = msg.get("media") or {}
         anchor = media.get("anchor") or {}
         c_name = anchor.get("chat_name") or s["chat_id"]
         ts_val = str(anchor.get("ts") or msg.get("ts", ""))
         ocr = media.get("ocr") or {}
-        raw_ocr = str(ocr.get("text") or msg.get("text") or "")
-        preview = raw_ocr.strip().replace("\n", " ")[:80]
-        masked_preview = mask_sensitive_digits(preview)
-        masked_cname = mask_sensitive_digits(c_name[:20])
+        preview = str(ocr.get("text") or msg.get("text") or "").strip().replace("\n", " ")[:80]
         lines.append(
-            f"{idx:<3} | {masked_cname:<20} | {ts_val:<24} | "
-            f"{masked_preview:<40}"
+            f"{idx:<3} | {mask_sensitive_digits(c_name[:20]):<20} | {ts_val:<24} | "
+            f"{mask_sensitive_digits(preview):<40}"
         )
 
-    pass_anchor = (
-        (has_media_count == 0)
-        or (anchor_complete_count == has_media_count)
-    )
-    pass_media = has_media_count == total_images
-    pass_url = valid_url_count == has_media_count
-
+    pass_anchor = (has_media_count == 0) or (anchor_complete_count == has_media_count)
     if ocr_enabled:
-        pass_text = text_rate >= 80.0
-        pass_ocr = ready_empty_rate >= 90.0
-        passed = pass_text and pass_anchor and pass_ocr
+        passed = (text_rate >= 80.0) and pass_anchor and (ready_empty_rate >= 90.0)
         detail_msg = (
             f"text_rate={text_rate:.1f}%[>=80%], "
             f"anchor={anchor_complete_count}/{has_media_count}[=100%], "
             f"ocr_ready_empty={ready_empty_rate:.1f}%[>=90%]"
         )
     else:
-        passed = pass_media and pass_anchor and pass_url
+        passed = (has_media_count == total_images) and pass_anchor and (valid_url_count == has_media_count)
         detail_msg = (
             f"ocr=disabled, media={has_media_count}/{total_images}[=100%], "
             f"url={valid_url_count}/{has_media_count}[=100%], "
@@ -354,9 +320,7 @@ def run_audit(
         )
 
     lines.append("")
-    status_str = "PASS" if passed else "FAIL"
-    lines.append(f"AUDIT: {status_str} ({detail_msg})")
-
+    lines.append(f"AUDIT: {'PASS' if passed else 'FAIL'} ({detail_msg})")
     return passed, "\n".join(lines)
 
 
@@ -590,6 +554,125 @@ def evaluate_probe_answer(
     return "miss", False, f"missing all keywords: {missing}"
 
 
+def _load_and_validate_probes(
+    probes_path: str,
+    fail_under: float,
+    require_zero_hallucination: bool,
+    min_probes: int,
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """Load probes JSON and validate required fields. Returns (probes, error_report)."""
+    if not os.path.isfile(probes_path):
+        _, _, score_line = evaluate_score_thresholds(
+            0, 0, 0, 0, fail_under, require_zero_hallucination
+        )
+        return None, f"Probes specification file not found: {probes_path}\n{score_line}"
+
+    try:
+        with open(probes_path, "r", encoding="utf-8") as f:
+            raw_data = json.load(f)
+    except Exception as e:
+        _, _, score_line = evaluate_score_thresholds(
+            0, 0, 0, 0, fail_under, require_zero_hallucination
+        )
+        return None, f"Failed to parse probes file: {e}\n{score_line}"
+
+    if isinstance(raw_data, list):
+        probes: List[Dict[str, Any]] = [
+            item for item in raw_data if not (isinstance(item, dict) and "_meta" in item)
+        ]
+    elif isinstance(raw_data, dict) and "probes" in raw_data:
+        probes = raw_data.get("probes", [])
+    else:
+        probes = []
+
+    if not isinstance(probes, list) or not probes:
+        _, _, score_line = evaluate_score_thresholds(
+            0, 0, 0, 0, fail_under, require_zero_hallucination
+        )
+        return None, f"Probes file is empty or not a valid JSON list.\n{score_line}"
+
+    total_probes = len(probes)
+    fail_line = f"SCORE: fail hit=0 partial=0 hallu=0 total={total_probes}"
+    if min_probes > 0 and total_probes < min_probes:
+        return None, (
+            f"Probes count ({total_probes}) below required minimum ({min_probes}).\n{fail_line}"
+        )
+
+    for idx, p in enumerate(probes, 1):
+        if not isinstance(p, dict):
+            return None, f"Probe #{idx} is not a valid JSON object.\n{fail_line}"
+        if not p.get("asset_id"):
+            return None, f"Probe #{idx} missing required 'asset_id'.\n{fail_line}"
+        if not p.get("question"):
+            return None, f"Probe #{idx} missing required 'question'.\n{fail_line}"
+
+    return probes, None
+
+
+def _run_score_dry_run(
+    probes: List[Dict[str, Any]],
+    probes_path: str,
+    webhook_type: str,
+    fail_under: float,
+    require_zero_hallucination: bool,
+) -> Tuple[bool, str]:
+    """Validate probe schemas and render a sample payload preview without network calls."""
+    total_probes = len(probes)
+    passed, comp_rate, score_line = evaluate_score_thresholds(
+        hits=total_probes,
+        partials=0,
+        hallucinations=0,
+        total=total_probes,
+        fail_under=fail_under,
+        require_zero_hallucination=require_zero_hallucination,
+    )
+    details = [
+        f"  - [{idx}/{total_probes}] id={p.get('id', f'probe_{idx:02d}')} "
+        f"type={p.get('type', 'generic')} asset={p.get('asset_id', '')[:12]}... "
+        f"question='{p.get('question', '')[:30]}...' [SCHEMA OK]"
+        for idx, p in enumerate(probes, 1)
+    ]
+
+    sample_probe = probes[0]
+    sample_msg: Dict[str, Any] = {
+        "kind": sample_probe.get("type", "image"),
+        "media": {
+            "asset_id": sample_probe.get("asset_id", ""),
+            "kind": "video" if "video" in sample_probe.get("type", "") else "image",
+            "anchor": {"chat_name": "SampleChat", "sender": "SampleSender", "ts": 1750000000},
+            "ocr": {"status": "ready", "text": " ".join(sample_probe.get("must_contain", []))},
+        },
+    }
+    sample_prompt = build_evaluation_prompt(sample_msg, sample_probe.get("question", ""))
+    dumped = json.dumps(
+        format_webhook_request(webhook_type, sample_prompt, sample_msg),
+        ensure_ascii=False,
+        indent=2,
+    )
+    truncated = dumped[:800] + "\n... [TRUNCATED to 800 chars]" if len(dumped) > 800 else dumped
+
+    summary_lines = [
+        "=== Semantic Probe Score Summary (DRY-RUN) ===",
+        f"Probes File:        {probes_path}",
+        f"Total Probes:       {total_probes}",
+        f"Hit Rate:           100.0% ({total_probes}/{total_probes})",
+        f"Composite Score:    {comp_rate * 100:.1f}%",
+        "Hallucinations:     0",
+        f"Fail Under:         {fail_under}",
+        f"Require Zero Hallu: {require_zero_hallucination}",
+        f"OVERALL:            {'PASS' if passed else 'FAIL'}",
+        "",
+        "Details (Schema Validation):",
+        *details,
+        "",
+        f"Sample Payload Preview (1/{total_probes}):",
+        truncated,
+        "",
+        score_line,
+    ]
+    return passed, "\n".join(summary_lines)
+
+
 def run_score(
     data: Optional[Dict[str, Any]],
     probes_path: str,
@@ -603,167 +686,30 @@ def run_score(
     min_probes: int = 0,
 ) -> Tuple[bool, str]:
     """Execute --score evaluation against probes.json."""
-    if not os.path.isfile(probes_path):
-        _, _, score_line = evaluate_score_thresholds(
-            0, 0, 0, 0, fail_under, require_zero_hallucination
-        )
-        return False, (
-            f"Probes specification file not found: {probes_path}\n{score_line}"
-        )
+    probes, err_report = _load_and_validate_probes(
+        probes_path, fail_under, require_zero_hallucination, min_probes
+    )
+    if err_report is not None or probes is None:
+        return False, err_report or ""
 
-    try:
-        with open(probes_path, "r", encoding="utf-8") as f:
-            raw_data = json.load(f)
-    except Exception as e:
-        _, _, score_line = evaluate_score_thresholds(
-            0, 0, 0, 0, fail_under, require_zero_hallucination
-        )
-        return False, f"Failed to parse probes file: {e}\n{score_line}"
-
-    if isinstance(raw_data, list):
-        probes: List[Dict[str, Any]] = [
-            item
-            for item in raw_data
-            if not (isinstance(item, dict) and "_meta" in item)
-        ]
-    elif isinstance(raw_data, dict) and "probes" in raw_data:
-        probes = raw_data.get("probes", [])
-    else:
-        probes = []
-
-    if not isinstance(probes, list) or not probes:
-        _, _, score_line = evaluate_score_thresholds(
-            0, 0, 0, 0, fail_under, require_zero_hallucination
-        )
-        return False, (
-            "Probes file is empty or not a valid JSON list.\n" f"{score_line}"
+    if dry_run:
+        return _run_score_dry_run(
+            probes, probes_path, webhook_type, fail_under, require_zero_hallucination
         )
 
     total_probes = len(probes)
-    if min_probes > 0 and total_probes < min_probes:
-        score_line = f"SCORE: fail hit=0 partial=0 hallu=0 total={total_probes}"
-        return False, (
-            f"Probes count ({total_probes}) below required minimum "
-            f"({min_probes}).\n{score_line}"
-        )
-
-    for idx, p in enumerate(probes, 1):
-        if not isinstance(p, dict):
-            score_line = f"SCORE: fail hit=0 partial=0 hallu=0 total={total_probes}"
-            return False, (
-                f"Probe #{idx} is not a valid JSON object.\n{score_line}"
-            )
-        if not p.get("asset_id"):
-            score_line = f"SCORE: fail hit=0 partial=0 hallu=0 total={total_probes}"
-            return False, (
-                f"Probe #{idx} missing required 'asset_id'.\n{score_line}"
-            )
-        if not p.get("question"):
-            score_line = f"SCORE: fail hit=0 partial=0 hallu=0 total={total_probes}"
-            return False, (
-                f"Probe #{idx} missing required 'question'.\n{score_line}"
-            )
-
-    if dry_run:
-        hits = total_probes
-        partials = 0
-        hallucinations = 0
-        passed, comp_rate, score_line = evaluate_score_thresholds(
-            hits=hits,
-            partials=partials,
-            hallucinations=hallucinations,
-            total=total_probes,
-            fail_under=fail_under,
-            require_zero_hallucination=require_zero_hallucination,
-        )
-        details: List[str] = []
-        for idx, p in enumerate(probes, 1):
-            pid = p.get("id", f"probe_{idx:02d}")
-            ptype = p.get("type", "generic")
-            aid = p.get("asset_id", "")
-            q = p.get("question", "")
-            details.append(
-                f"  - [{idx}/{total_probes}] id={pid} type={ptype} "
-                f"asset={aid[:12]}... question='{q[:30]}...' [SCHEMA OK]"
-            )
-
-        sample_probe = probes[0]
-        sample_aid = sample_probe.get("asset_id", "")
-        sample_msg: Dict[str, Any] = {
-            "kind": sample_probe.get("type", "image"),
-            "media": {
-                "asset_id": sample_aid,
-                "kind": (
-                    "video"
-                    if "video" in sample_probe.get("type", "")
-                    else "image"
-                ),
-                "anchor": {
-                    "chat_name": "SampleChat",
-                    "sender": "SampleSender",
-                    "ts": 1750000000,
-                },
-                "ocr": {
-                    "status": "ready",
-                    "text": " ".join(sample_probe.get("must_contain", [])),
-                },
-            },
-        }
-        sample_prompt = build_evaluation_prompt(
-            sample_msg, sample_probe.get("question", "")
-        )
-        sample_payload = format_webhook_request(
-            webhook_type, sample_prompt, sample_msg
-        )
-        dumped = json.dumps(sample_payload, ensure_ascii=False, indent=2)
-        if len(dumped) > 800:
-            truncated = dumped[:800] + "\n... [TRUNCATED to 800 chars]"
-        else:
-            truncated = dumped
-
-        summary_lines = [
-            "=== Semantic Probe Score Summary (DRY-RUN) ===",
-            f"Probes File:        {probes_path}",
-            f"Total Probes:       {total_probes}",
-            f"Hit Rate:           100.0% ({hits}/{total_probes})",
-            f"Composite Score:    {comp_rate * 100:.1f}%",
-            f"Hallucinations:     {hallucinations}",
-            f"Fail Under:         {fail_under}",
-            f"Require Zero Hallu: {require_zero_hallucination}",
-            f"OVERALL:            {'PASS' if passed else 'FAIL'}",
-            "",
-            "Details (Schema Validation):",
-            *details,
-            "",
-            f"Sample Payload Preview (1/{total_probes}):",
-            truncated,
-            "",
-            score_line,
-        ]
-        return passed, "\n".join(summary_lines)
-
     media_messages = (
-        extract_media_messages(
-            data or {}, target_kind="image", chats_filter=chats_filter
-        )
-        + extract_media_messages(
-            data or {}, target_kind="video", chats_filter=chats_filter
-        )
+        extract_media_messages(data or {}, target_kind="image", chats_filter=chats_filter)
+        + extract_media_messages(data or {}, target_kind="video", chats_filter=chats_filter)
     )
     asset_map: Dict[str, Dict[str, Any]] = {}
     for _, msg in media_messages:
         media = msg.get("media")
-        if isinstance(media, dict):
-            aid = media.get("asset_id")
-            if aid:
-                asset_map[aid] = msg
+        if isinstance(media, dict) and media.get("asset_id"):
+            asset_map[media["asset_id"]] = msg
 
-    hits = 0
-    partials = 0
-    hallucinations = 0
-    grounding_successes = 0
-
-    details = []
+    hits = partials = hallucinations = grounding_successes = 0
+    details: List[str] = []
 
     for idx, probe in enumerate(probes, 1):
         asset_id = probe.get("asset_id", "")
@@ -774,22 +720,15 @@ def run_score(
 
         msg = asset_map.get(asset_id)
         if not msg:
-            details.append(
-                f"[{idx}/{total_probes}] Asset '{asset_id}' not found! FAIL"
-            )
+            details.append(f"[{idx}/{total_probes}] Asset '{asset_id}' not found! FAIL")
             continue
 
-        prompt = build_evaluation_prompt(msg, question)
-        req_payload = format_webhook_request(webhook_type, prompt, msg)
-
-        code, resp_body, err = post_probe_request(
-            webhook_url, req_payload, timeout=timeout
+        req_payload = format_webhook_request(
+            webhook_type, build_evaluation_prompt(msg, question), msg
         )
+        code, resp_body, err = post_probe_request(webhook_url, req_payload, timeout=timeout)
         if err or code < 200 or code >= 300:
-            details.append(
-                f"[{idx}/{total_probes}] Request failed (status={code}): "
-                f"{err} FAIL"
-            )
+            details.append(f"[{idx}/{total_probes}] Request failed (status={code}): {err} FAIL")
             continue
 
         answer = parse_webhook_response(webhook_type, resp_body)
@@ -800,54 +739,32 @@ def run_score(
             expect_empty=expect_empty,
         )
 
-        probe_ok = False
+        probe_ok = outcome == "hit"
         if outcome == "hit":
             hits += 1
-            probe_ok = True
         elif outcome == "partial":
             partials += 1
         elif outcome == "hallucination":
             hallucinations += 1
 
-        # Check grounding against chat_name
-        media = msg.get("media") or {}
-        anchor = media.get("anchor") or {}
-        c_name = anchor.get("chat_name")
-        if c_name and c_name in answer:
-            grounding_successes += 1
-        elif not expect_empty and probe_ok:
+        c_name = ((msg.get("media") or {}).get("anchor") or {}).get("chat_name")
+        if (c_name and c_name in answer) or (not expect_empty and probe_ok):
             grounding_successes += 1
 
-        status_tag = (
-            "PASS"
-            if probe_ok
-            else ("PARTIAL" if outcome == "partial" else "FAIL")
-        )
-        details.append(
-            f"--- Probe #{idx} [{status_tag}] (asset={asset_id[:12]}...) ---"
-        )
+        status_tag = "PASS" if probe_ok else ("PARTIAL" if outcome == "partial" else "FAIL")
+        details.append(f"--- Probe #{idx} [{status_tag}] (asset={asset_id[:12]}...) ---")
         details.append(f"Question: {question}")
         if expect_empty:
-            details.append(
-                f"Expect Empty: True, Hallucination: {is_hallu} "
-                f"({hallu_reason})"
-            )
+            details.append(f"Expect Empty: True, Hallucination: {is_hallu} ({hallu_reason})")
         else:
             details.append(f"Must Contain: {must_contain}")
         details.append(f"Answer: {answer.strip()[:300]}")
         if is_hallu:
-            details.append(
-                f"Full Suspicious Answer for Review:\n{answer}"
-            )
+            details.append(f"Full Suspicious Answer for Review:\n{answer}")
 
-    if total_probes > 0:
-        hit_rate = (hits / total_probes) * 100.0
-        grounding_rate = (grounding_successes / total_probes) * 100.0
-    else:
-        hit_rate = 0.0
-        grounding_rate = 0.0
-
-    passed, comp_rate, score_line = evaluate_score_thresholds(
+    hit_rate = (hits / total_probes) * 100.0 if total_probes > 0 else 0.0
+    grounding_rate = (grounding_successes / total_probes) * 100.0 if total_probes > 0 else 0.0
+    passed, _comp_rate, score_line = evaluate_score_thresholds(
         hits=hits,
         partials=partials,
         hallucinations=hallucinations,
@@ -972,6 +889,90 @@ def locate_local_poster_file(
                     return matches[0]
 
     return None
+def _build_vision_content_for_item(
+    chat_id: str,
+    msg: Dict[str, Any],
+    *,
+    only: str,
+    base: str,
+    no_base64: bool,
+    image_dir: Optional[str],
+    input_file: Optional[str],
+    video_mode: str,
+) -> List[Dict[str, Any]]:
+    """Build OpenAI multimodal message content blocks for one image/video item."""
+    media = msg.get("media") or {}
+    aid = media.get("asset_id", "unknown")
+    anchor = media.get("anchor") or {}
+    context_lines = [
+        f"会话名称: {anchor.get('chat_name') or chat_id}",
+        f"发送时间: {anchor.get('ts') or msg.get('ts', '')}",
+        f"发送者: {anchor.get('sender') or msg.get('sender', '')}",
+    ]
+    ocr_text = (media.get("ocr") or {}).get("text")
+    if ocr_text and str(ocr_text).strip():
+        context_lines.append(f"OCR识别参考文本:\n{ocr_text.strip()}")
+
+    content_list: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(context_lines)}]
+
+    if only == "video":
+        rel_url = media.get("url") or f"/api/wechat/media/{aid}/video.mp4"
+        abs_url = f"{base}{rel_url}" if base else rel_url
+        duration_s = media.get("duration_s")
+        dur_str = f"{duration_s}s" if duration_s is not None else "未知时长"
+        poster_file = (
+            locate_local_poster_file(media, image_dir, input_file) if not no_base64 else None
+        )
+        if video_mode == "url":
+            content_list.append({
+                "type": "text",
+                "text": f"视频链接：{abs_url}（时长 {dur_str}，需 Bearer 鉴权；大文件不进行 base64 内联）",
+            })
+        elif poster_file and poster_file.is_file():
+            p_bytes = base64.b64encode(poster_file.read_bytes()).decode("ascii")
+            p_fmt = poster_file.suffix.lstrip(".").lower()
+            if p_fmt in ("jpg", ""):
+                p_fmt = "jpeg"
+            content_list.append({
+                "type": "text",
+                "text": f"这是视频首帧（时长 {dur_str}），视频本体见 {abs_url}",
+            })
+            content_list.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/{p_fmt};base64,{p_bytes}"},
+            })
+            if video_mode == "both":
+                content_list.append({
+                    "type": "text",
+                    "text": f"视频链接：{abs_url}（需 Bearer 鉴权）",
+                })
+        else:
+            content_list.append({
+                "type": "text",
+                "text": f"视频链接：{abs_url}（时长 {dur_str}，无首帧，需消费端自行拉取视频抽帧）",
+            })
+        return content_list
+
+    local_file = locate_local_media_file(media, image_dir, input_file)
+    fmt = (media.get("format") or "jpeg").lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if not no_base64 and local_file and local_file.is_file():
+        b64_bytes = base64.b64encode(local_file.read_bytes()).decode("ascii")
+        image_url_val = f"data:image/{fmt};base64,{b64_bytes}"
+    else:
+        rel_url = media.get("url") or f"/api/wechat/media/{aid}/image.{fmt}"
+        image_url_val = f"{base}{rel_url}" if base else rel_url
+
+    content_list.append({"type": "image_url", "image_url": {"url": image_url_val}})
+    if not image_url_val.startswith("data:"):
+        content_list.append({
+            "type": "text",
+            "text": "提示：从 media_url_abs 获取原图需携带 Bearer Token 鉴权请求头。",
+        })
+    return content_list
+
+
 def run_vision(
     data: Dict[str, Any],
     vision_model: str = "gpt-4o",
@@ -986,139 +987,34 @@ def run_vision(
     video_mode: str = "poster",
 ) -> str:
     """Generate OpenAI-compatible multimodal payload for Muse."""
-    items = extract_media_messages(
-        data, target_kind=only, chats_filter=chats_filter
-    )
-    lines: List[str] = []
-    lines.append(
-        "[INFO] 这是给 Muse 的载荷，本工具不发送。"
-        f"（Kind: {only}, Vision Model: {vision_model}, limit: {limit}）"
-    )
-
+    items = extract_media_messages(data, target_kind=only, chats_filter=chats_filter)
+    lines: List[str] = [
+        f"[INFO] 这是给 Muse 的载荷，本工具不发送。（Kind: {only}, Vision Model: {vision_model}, limit: {limit}）"
+    ]
     if not items:
         lines.append(f"No {only} messages found in dataset.")
         return "\n".join(lines)
 
-    sample_items = items[:limit]
-    base = (
-        public_base_url.rstrip("/")
-        or derive_base_url(export_url).rstrip("/")
-    )
-
-    for idx, (chat_id, msg) in enumerate(sample_items, 1):
-        media = msg.get("media") or {}
-        aid = media.get("asset_id", "unknown")
-        anchor = media.get("anchor") or {}
-        chat_name = anchor.get("chat_name") or chat_id
-        ts_val = anchor.get("ts") or msg.get("ts", "")
-        sender = anchor.get("sender") or msg.get("sender", "")
-
-        context_lines = [
-            f"会话名称: {chat_name}",
-            f"发送时间: {ts_val}",
-            f"发送者: {sender}",
-        ]
-        ocr = media.get("ocr") or {}
-        ocr_text = ocr.get("text")
-        if ocr_text and str(ocr_text).strip():
-            context_lines.append(f"OCR识别参考文本:\n{ocr_text.strip()}")
-
-        text_block = "\n".join(context_lines)
-
-        content_list: List[Dict[str, Any]] = [
-            {"type": "text", "text": text_block},
-        ]
-
-        if only == "video":
-            rel_url = media.get("url") or f"/api/wechat/media/{aid}/video.mp4"
-            abs_url = f"{base}{rel_url}" if base else rel_url
-            duration_s = media.get("duration_s")
-            dur_str = f"{duration_s}s" if duration_s is not None else "未知时长"
-
-            poster_file = (
-                locate_local_poster_file(media, image_dir, input_file)
-                if not no_base64
-                else None
-            )
-
-            if video_mode == "url":
-                content_list.append({
-                    "type": "text",
-                    "text": (
-                        f"视频链接：{abs_url}（时长 {dur_str}，需 Bearer 鉴权；"
-                        "大文件不进行 base64 内联）"
-                    ),
-                })
-            elif poster_file and poster_file.is_file():
-                p_bytes = base64.b64encode(poster_file.read_bytes()).decode("ascii")
-                p_fmt = poster_file.suffix.lstrip(".").lower()
-                if p_fmt in ("jpg", ""):
-                    p_fmt = "jpeg"
-                img_data_url = f"data:image/{p_fmt};base64,{p_bytes}"
-
-                content_list.append({
-                    "type": "text",
-                    "text": f"这是视频首帧（时长 {dur_str}），视频本体见 {abs_url}",
-                })
-                content_list.append({
-                    "type": "image_url",
-                    "image_url": {"url": img_data_url},
-                })
-                if video_mode == "both":
-                    content_list.append({
-                        "type": "text",
-                        "text": f"视频链接：{abs_url}（需 Bearer 鉴权）",
-                    })
-            else:
-                # Poster not found locally or poster is None
-                content_list.append({
-                    "type": "text",
-                    "text": (
-                        f"视频链接：{abs_url}（时长 {dur_str}，无首帧，需消费端自行拉取视频抽帧）"
-                    ),
-                })
-        else:
-            local_file = locate_local_media_file(media, image_dir, input_file)
-            fmt = (media.get("format") or "jpeg").lower()
-            if fmt == "jpg":
-                fmt = "jpeg"
-            if not no_base64 and local_file and local_file.is_file():
-                b64_bytes = base64.b64encode(
-                    local_file.read_bytes()
-                ).decode("ascii")
-                image_url_val = f"data:image/{fmt};base64,{b64_bytes}"
-            else:
-                rel_url = (
-                    media.get("url")
-                    or f"/api/wechat/media/{aid}/image.{fmt}"
-                )
-                abs_url = f"{base}{rel_url}" if base else rel_url
-                image_url_val = abs_url
-
-            content_list.append({
-                "type": "image_url",
-                "image_url": {"url": image_url_val},
-            })
-            if not image_url_val.startswith("data:"):
-                content_list.append({
-                    "type": "text",
-                    "text": "提示：从 media_url_abs 获取原图需携带 Bearer Token 鉴权请求头。",
-                })
-
+    base = public_base_url.rstrip("/") or derive_base_url(export_url).rstrip("/")
+    for idx, (chat_id, msg) in enumerate(items[:limit], 1):
+        aid = (msg.get("media") or {}).get("asset_id", "unknown")
+        content_list = _build_vision_content_for_item(
+            chat_id,
+            msg,
+            only=only,
+            base=base,
+            no_base64=no_base64,
+            image_dir=image_dir,
+            input_file=input_file,
+            video_mode=video_mode,
+        )
         payload = {
             "model": vision_model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": content_list,
-                }
-            ],
+            "messages": [{"role": "user", "content": content_list}],
             "temperature": 0.0,
         }
-
-        dumped = json.dumps(payload, ensure_ascii=False, indent=2)
         lines.append(f"\n--- Vision Payload #{idx} (asset_id={aid}) ---")
-        lines.append(dumped)
+        lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
 
     return "\n".join(lines)
 
