@@ -16,7 +16,10 @@ import struct
 from datetime import datetime
 from xml.etree import ElementTree as ET
 
-from Crypto.Cipher import AES
+try:
+    from Crypto.Cipher import AES
+except ImportError:
+    AES = None
 
 
 PAGE_SIZE = 4096
@@ -51,6 +54,8 @@ def get_db_base(config):
 
 
 def decrypt_db(db_path, key_hex, out_path):
+    if AES is None:
+        raise RuntimeError("pycryptodome is required to decrypt raw SNS databases")
     key = bytes.fromhex(key_hex)
     with open(db_path, "rb") as f:
         data = f.read()
