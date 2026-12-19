@@ -13,7 +13,7 @@ import os
 import re
 import sqlite3
 import struct
-from datetime import datetime, timedelta
+from datetime import datetime
 from xml.etree import ElementTree as ET
 
 from Crypto.Cipher import AES

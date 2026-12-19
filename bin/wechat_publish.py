@@ -23,7 +23,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from typing import Any, Callable
+from typing import Any
 
 # Add scripts directory to sys.path
 SKILL_ROOT = Path(__file__).resolve().parents[1]
