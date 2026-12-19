@@ -29,6 +29,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import wx_contract  # noqa: E402
+import wechat_appmsg  # noqa: E402
 try:
     from wechat_shards import message_db_paths
 except ImportError:
@@ -455,10 +456,13 @@ def map_message_type(local_type: int, raw_text: str) -> tuple[str, str, str]:
     elif base_type == 43:
         return "video", "", "视频"
     elif base_type == 49:
-        kind = "file" if ("<type>6</type>" in raw_text or "<type>74</type>" in raw_text) else "link"
-        return kind, raw_text, "卡片/链接/文件"
+        return wechat_appmsg.parse_appmsg(raw_text)
     elif base_type == 47:
-        return "other", "", "动画表情"
+        em = wechat_appmsg.parse_emoji(raw_text)
+        desc = em.get("desc") or ""
+        text = f"{em['prefix']}[动画表情: {desc}]" if desc else em["prefix"]
+        note = f"动画表情（{desc}）" if desc else "动画表情"
+        return "other", text, note
     elif base_type == 48:
         return "other", raw_text, "位置"
     elif base_type == 10000:
