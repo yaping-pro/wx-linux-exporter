@@ -10,7 +10,16 @@ WorkingDirectory=__WXHOME__/.local/share/wechat-vault
 ExecStart=/usr/bin/python3 __WXHOME__/.local/share/wechat-vault/bin/wechat_export_api.py --config __WXHOME__/.local/share/wechat-vault/config/export_service.json
 Restart=always
 RestartSec=5
+TimeoutStopSec=15
 Environment=PYTHONUNBUFFERED=1
+# Sandboxing & resource bounds
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=__WXHOME__/.local/share/wechat-vault
+MemoryMax=1G
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

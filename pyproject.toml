@@ -73,6 +73,8 @@ package-dir = {"" = "bin", "clients" = "clients"}
 packages = ["clients"]
 py-modules = [
     "wechat_export_api",
+    "wechat_appmsg",
+    "wechat_mcp",
     "wechat_media",
     "wechat_image",
     "wechat_ocr",
