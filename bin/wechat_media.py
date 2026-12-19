@@ -34,8 +34,10 @@ try:
     import zstandard
 except ImportError:
     zstandard = None
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
@@ -327,12 +329,41 @@ def discover_wechat_files_root(pattern: str) -> Path | None:
     return None
 
 
+def _message_shards(decrypted: Path) -> list[Path]:
+    """Return sorted message DB shards under decrypted/message."""
+    return sorted(
+        p for p in (decrypted / "message").glob("*.db")
+        if re.fullmatch(r"(message|biz_message)_\d+\.db", p.name)
+    )
+
+
+def _resolve_msg_sender(
+    is_group: bool,
+    text: str,
+    rsid: Any,
+    n2id: dict[int, str],
+    chat: str,
+) -> str:
+    """Resolve raw sender identifier for a decrypted message row."""
+    if is_group:
+        match_sender = re.match(r"^([a-zA-Z0-9_\-]+):\n", text)
+        if match_sender:
+            return match_sender.group(1)
+        if rsid and int(rsid) in n2id:
+            return n2id[int(rsid)]
+        return "我"
+    if rsid and int(rsid) in n2id:
+        return n2id[int(rsid)]
+    if rsid == 0:
+        return "我"
+    return chat
+
+
 def load_hardlink(decrypted: Path) -> tuple[dict[int, str], dict[str, tuple]]:
     hl = decrypted / "hardlink" / "hardlink.db"
     if not hl.is_file():
         return {}, {}
-    con = sqlite3.connect(f"file:{hl}?mode=ro&immutable=1", uri=True)
-    try:
+    with wx_store.open_ro_db(hl) as con:
         dir2id = {r[0]: r[1] for r in con.execute("SELECT rowid, username FROM dir2id")}
         files = {}
         cursor = con.execute(
@@ -344,8 +375,6 @@ def load_hardlink(decrypted: Path) -> tuple[dict[int, str], dict[str, tuple]]:
             ):
                 files[str(md5)] = (str(fn), d1, d2, int(size or 0))
         return dir2id, files
-    finally:
-        con.close()
 
 
 def resolve_source(files_root: Path, dir2id: dict, entry: tuple, name_hint: str) -> tuple[Path | None, str]:
@@ -471,11 +500,8 @@ def call_mineru_chunked(staged: Path, out_dir: Path, name: str, lang: str,
 
 def iter_file_messages(decrypted: Path, allow_md5: set[str], since: int):
     """产出 (chat_id, local_id, create_time, appmsg_xml)。"""
-    shards = sorted(p for p in (decrypted / "message").glob("*.db")
-                    if re.fullmatch(r"(message|biz_message)_\d+\.db", p.name))
-    for shard in shards:
-        con = sqlite3.connect(f"file:{shard}?mode=ro&immutable=1", uri=True)
-        try:
+    for shard in _message_shards(decrypted):
+        with wx_store.open_ro_db(shard) as con:
             chat_by_table: dict[str, str] = {}
             try:
                 for _rid, uname in con.execute("SELECT rowid, user_name FROM Name2Id"):
@@ -500,17 +526,12 @@ def iter_file_messages(decrypted: Path, allow_md5: set[str], since: int):
                     if "<type>6</type>" not in text and "<type>74</type>" not in text:
                         continue
                     yield chat, int(lid), int(ct), text
-        finally:
-            con.close()
 
 
 def iter_voice_messages(decrypted: Path, allow_md5: set[str], since: int):
     """产出 (chat_id, local_id, create_time, packed_info_data)——仅语音消息。"""
-    shards = sorted(p for p in (decrypted / "message").glob("*.db")
-                    if re.fullmatch(r"(message|biz_message)_\d+\.db", p.name))
-    for shard in shards:
-        con = sqlite3.connect(f"file:{shard}?mode=ro&immutable=1", uri=True)
-        try:
+    for shard in _message_shards(decrypted):
+        with wx_store.open_ro_db(shard) as con:
             chat_by_table: dict[str, str] = {}
             try:
                 for _rid, uname in con.execute("SELECT rowid, user_name FROM Name2Id"):
@@ -532,8 +553,6 @@ def iter_voice_messages(decrypted: Path, allow_md5: set[str], since: int):
                      f"ORDER BY create_time DESC")
                 for lid, ct, packed in con.execute(q, (since,)):
                     yield chat, int(lid), int(ct), packed
-        finally:
-            con.close()
 
 
 def clean_asset_id(raw_name: str) -> str:
@@ -592,9 +611,7 @@ def resolve_chat_name(chat_id: str, target: Path) -> str:
     contact_path = decrypted / "contact" / "contact.db"
     if contact_path.is_file():
         try:
-            uri = f"file:{contact_path.resolve()}?mode=ro&immutable=1"
-            con = sqlite3.connect(uri, uri=True)
-            try:
+            with wx_store.open_ro_db(contact_path) as con:
                 cursor = con.execute("PRAGMA table_info(contact)")
                 cols = {r[1].lower(): r[1] for r in cursor.fetchall()}
                 u_col = cols.get("username", "username")
@@ -604,23 +621,16 @@ def resolve_chat_name(chat_id: str, target: Path) -> str:
                 query = f"SELECT {r_col}, {n_col}, {a_col} FROM contact WHERE {u_col} = ?"
                 row = con.execute(query, (chat_id,)).fetchone()
                 if row:
-                    remark = str(row[0] or "").strip()
-                    nick = str(row[1] or "").strip()
-                    alias = str(row[2] or "").strip()
-                    display = remark or nick or alias
+                    display = str(row[0] or "").strip() or str(row[1] or "").strip() or str(row[2] or "").strip()
                     if display:
                         return display
-            finally:
-                con.close()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
 
     session_path = decrypted / "session" / "session.db"
     if session_path.is_file():
         try:
-            uri = f"file:{session_path.resolve()}?mode=ro&immutable=1"
-            con = sqlite3.connect(uri, uri=True)
-            try:
+            with wx_store.open_ro_db(session_path) as con:
                 cursor = con.execute("PRAGMA table_info(SessionTable)")
                 cols = {r[1].lower(): r[1] for r in cursor.fetchall()}
                 if "username" in cols:
@@ -635,67 +645,45 @@ def resolve_chat_name(chat_id: str, target: Path) -> str:
                         row = con.execute(query, (chat_id,)).fetchone()
                         if row and str(row[0] or "").strip():
                             return str(row[0]).strip()
-            finally:
-                con.close()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
 
     return chat_id
 
 
-def load_image_hardlink(decrypted: Path) -> tuple[dict[int, str], dict[str, tuple]]:
+def _load_media_hardlink(decrypted: Path, table_name: str) -> tuple[dict[int, str], dict[str, tuple]]:
+    """Load dir2id and md5 -> (file_name, dir1, dir2) from hardlink.db."""
     hl = decrypted / "hardlink" / "hardlink.db"
     if not hl.is_file():
         return {}, {}
-    con = sqlite3.connect(f"file:{hl}?mode=ro&immutable=1", uri=True)
-    try:
+    with wx_store.open_ro_db(hl) as con:
         dir2id: dict[int, str] = {}
         try:
             dir2id = {r[0]: r[1] for r in con.execute("SELECT rowid, username FROM dir2id")}
         except sqlite3.Error:
             pass
-        images: dict[str, tuple] = {}
+        entries: dict[str, tuple] = {}
         try:
             cursor = con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='image_hardlink_info_v4'"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                (table_name,),
             )
             if cursor.fetchone():
                 for md5, fn, d1, d2 in con.execute(
-                    "SELECT md5, file_name, dir1, dir2 FROM image_hardlink_info_v4"
+                    f"SELECT md5, file_name, dir1, dir2 FROM [{table_name}]"
                 ):
-                    images[str(md5).lower()] = (str(fn), d1, d2)
+                    entries[str(md5).lower()] = (str(fn), d1, d2)
         except sqlite3.Error:
             pass
-        return dir2id, images
-    finally:
-        con.close()
+        return dir2id, entries
+
+
+def load_image_hardlink(decrypted: Path) -> tuple[dict[int, str], dict[str, tuple]]:
+    return _load_media_hardlink(decrypted, "image_hardlink_info_v4")
+
 
 def load_video_hardlink(decrypted: Path) -> tuple[dict[int, str], dict[str, tuple]]:
-    hl = decrypted / "hardlink" / "hardlink.db"
-    if not hl.is_file():
-        return {}, {}
-    con = sqlite3.connect(f"file:{hl}?mode=ro&immutable=1", uri=True)
-    try:
-        dir2id: dict[int, str] = {}
-        try:
-            dir2id = {r[0]: r[1] for r in con.execute("SELECT rowid, username FROM dir2id")}
-        except sqlite3.Error:
-            pass
-        videos: dict[str, tuple] = {}
-        try:
-            cursor = con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='video_hardlink_info_v4'"
-            )
-            if cursor.fetchone():
-                for md5, fn, d1, d2 in con.execute(
-                    "SELECT md5, file_name, dir1, dir2 FROM video_hardlink_info_v4"
-                ):
-                    videos[str(md5).lower()] = (str(fn), d1, d2)
-        except sqlite3.Error:
-            pass
-        return dir2id, videos
-    finally:
-        con.close()
+    return _load_media_hardlink(decrypted, "video_hardlink_info_v4")
 
 
 def find_video_source(
@@ -838,11 +826,8 @@ def find_image_dat(
 
 def iter_image_messages(decrypted: Path, allow_md5: set[str], since: int):
     """产出 (chat_id, local_id, create_time, sender, img_info)——仅图片消息。"""
-    shards = sorted(p for p in (decrypted / "message").glob("*.db")
-                    if re.fullmatch(r"(message|biz_message)_\d+\.db", p.name))
-    for shard in shards:
-        con = sqlite3.connect(f"file:{shard}?mode=ro&immutable=1", uri=True)
-        try:
+    for shard in _message_shards(decrypted):
+        with wx_store.open_ro_db(shard) as con:
             chat_by_table: dict[str, str] = {}
             n2id: dict[int, str] = {}
             try:
@@ -869,20 +854,7 @@ def iter_image_messages(decrypted: Path, allow_md5: set[str], since: int):
                      f"ORDER BY create_time DESC")
                 for lid, rsid, ct, mc, cc in con.execute(q, (since,)):
                     text = decompress(mc) or decompress(cc)
-                    sender = "我"
-                    if is_group:
-                        match_sender = re.match(r"^([a-zA-Z0-9_\-]+):\n", text)
-                        if match_sender:
-                            sender = match_sender.group(1)
-                        elif rsid and int(rsid) in n2id:
-                            sender = n2id[int(rsid)]
-                    else:
-                        if rsid and int(rsid) in n2id:
-                            sender = n2id[int(rsid)]
-                        elif rsid == 0:
-                            sender = "我"
-                        else:
-                            sender = chat
+                    sender = _resolve_msg_sender(is_group, text, rsid, n2id, chat)
 
                     m_md5 = (
                         re.search(r'md5=["\']([0-9a-fA-F]{32}(?:_[thb])?)["\']', text)
@@ -900,16 +872,12 @@ def iter_image_messages(decrypted: Path, allow_md5: set[str], since: int):
                         "raw_xml": text,
                     }
                     yield chat, int(lid), int(ct), sender, img_info
-        finally:
-            con.close()
+
 
 def iter_video_messages(decrypted: Path, allow_md5: set[str], since: int):
     """产出 (chat_id, local_id, create_time, sender, video_info)——仅视频消息 (local_type=43)。"""
-    shards = sorted(p for p in (decrypted / "message").glob("*.db")
-                    if re.fullmatch(r"(message|biz_message)_\d+\.db", p.name))
-    for shard in shards:
-        con = sqlite3.connect(f"file:{shard}?mode=ro&immutable=1", uri=True)
-        try:
+    for shard in _message_shards(decrypted):
+        with wx_store.open_ro_db(shard) as con:
             chat_by_table: dict[str, str] = {}
             n2id: dict[int, str] = {}
             try:
@@ -936,20 +904,7 @@ def iter_video_messages(decrypted: Path, allow_md5: set[str], since: int):
                      f"ORDER BY create_time DESC")
                 for lid, rsid, ct, mc, cc in con.execute(q, (since,)):
                     text = decompress(mc) or decompress(cc)
-                    sender = "我"
-                    if is_group:
-                        match_sender = re.match(r"^([a-zA-Z0-9_\-]+):\n", text)
-                        if match_sender:
-                            sender = match_sender.group(1)
-                        elif rsid and int(rsid) in n2id:
-                            sender = n2id[int(rsid)]
-                    else:
-                        if rsid and int(rsid) in n2id:
-                            sender = n2id[int(rsid)]
-                        elif rsid == 0:
-                            sender = "我"
-                        else:
-                            sender = chat
+                    sender = _resolve_msg_sender(is_group, text, rsid, n2id, chat)
 
                     m_md5 = (
                         re.search(r'md5=["\']([0-9a-fA-F]{32})["\']', text)
@@ -970,8 +925,820 @@ def iter_video_messages(decrypted: Path, allow_md5: set[str], since: int):
                         "raw_xml": text,
                     }
                     yield chat, int(lid), int(ct), sender, video_info
-        finally:
-            con.close()
+
+
+@dataclass
+class _MediaRunContext:
+    """Shared mutable state and configuration for a single wechat_media run."""
+
+    args: argparse.Namespace
+    policy: dict[str, Any]
+    vault: Path
+    decrypted: Path
+    ledger: dict[str, Any]
+    daily: dict[str, Any]
+    budgets: dict[str, int]
+    max_items: int
+    since: int
+    today: str
+    allow_md5: set[str]
+    files_root: Path | None
+    account_dir: Path | None
+    attach_root: Path | None
+    cache_root: Path | None
+    wxid: str
+    staging_root: Path
+    out_root: Path
+    skip_ext: set[str]
+    ext_allow: set[str]
+    max_chars: int
+    token_file: str | None
+    token_ok: bool
+    precise_max_bytes: int
+    processed: int = 0
+    settled_max: int = 0
+    summary: dict[str, int] = field(
+        default_factory=lambda: {"ready": 0, "skipped": 0, "failed": 0, "unresolved": 0}
+    )
+
+    def mark(self, key: str, value: Any, ts: int) -> None:
+        """登记消息→资产映射，并把已结算水位推进到该消息时间。"""
+        self.ledger["by_message"][key] = value
+        if ts > self.settled_max:
+            self.settled_max = ts
+
+
+def _link_or_copy(src: Path, dst: Path, overwrite: bool = False) -> None:
+    """Hardlink src -> dst when possible, falling back to shutil.copy2."""
+    if overwrite and dst.exists():
+        dst.unlink()
+    if dst.exists():
+        return
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _load_wechat_image() -> Any:
+    """Lazy-import wechat_image so environments without it can still run file/voice."""
+    try:
+        import wechat_image
+        return wechat_image
+    except ImportError:
+        return None
+
+
+def _resolve_image_keys(
+    wechat_image: Any,
+    policy: dict[str, Any],
+    account_dir: Path | None,
+    wxid: str,
+    vault: Path,
+) -> Any:
+    """Resolve image decryption keys once per run, logging failures without crashing."""
+    if not (wechat_image and account_dir):
+        return None
+    try:
+        return wechat_image.resolve_keys(
+            account_dir,
+            wxid,
+            templates=None,
+            allow_sudo=bool((policy.get("image") or {}).get("allow_sudo_memscan", False)),
+            cache_path=vault / "state" / "image_keys.json",
+        )
+    except Exception as e:  # noqa: BLE001
+        log(f"[WARN] resolve_keys 失败: {type(e).__name__}: {e}")
+        return None
+
+
+def _process_files(ctx: _MediaRunContext) -> None:
+    """Parse allowlisted file attachments via MinerU and update ledger."""
+    dir2id, hl_files = load_hardlink(ctx.decrypted)
+    for chat, lid, ct, text in iter_file_messages(ctx.decrypted, ctx.allow_md5, ctx.since):
+        if ctx.processed >= ctx.max_items:
+            log("[INFO] 达到本轮 max_items 上限，收工。")
+            break
+        key = f"{chat}|{lid}"
+        if kind_used(ctx.daily, "file") >= ctx.budgets["file"]:
+            defer_for_budget(ctx.ledger, "file", key, ct, ctx.summary)
+            log("[INFO] 今日文件预算用尽，收工。")
+            break
+
+        m_md5 = re.search(r"<md5>([0-9a-f]{32})</md5>", text)
+        m_title = re.search(r"<title>(.*?)</title>", text, re.S)
+        m_ext = re.search(r"<fileext>(.*?)</fileext>", text)
+        m_len = re.search(r"<totallen>(\d+)</totallen>", text)
+        md5 = (m_md5.group(1) if m_md5 else "").lower()
+        title = m_title.group(1).strip() if m_title else ""
+        ext = re.sub(r"[^a-z0-9]", "", (m_ext.group(1).strip().lower() if m_ext else ""))
+        declared = int(m_len.group(1)) if m_len else 0
+
+        if not md5:
+            ctx.mark(key, None, ct)
+            ctx.summary["skipped"] += 1
+            continue
+
+        existing = ctx.ledger["assets"].get(md5)
+        if existing and existing.get("state") in (STATE_READY, STATE_SKIPPED, STATE_FAILED):
+            ctx.mark(key, md5, ct)
+            ctx.summary["skipped"] += 1
+            continue
+        if existing and existing.get("state") == "pending":
+            max_retries = int((ctx.policy.get("readiness") or {}).get("max_parse_retries") or 2)
+            if int(existing.get("attempts") or 0) >= max_retries:
+                existing["state"] = STATE_FAILED
+                existing["deny_reason"] = "retries_exhausted"
+                ctx.mark(key, md5, ct)
+                ctx.summary["failed"] += 1
+                continue
+
+        def _skip_file(reason: str, *, unresolved: bool = False, extra: dict[str, Any] | None = None) -> None:
+            rec: dict[str, Any] = {
+                "md5": md5, "state": STATE_SKIPPED, "deny_reason": reason,
+                "ext": ext, "name": title, "chat": chat, "local_id": lid,
+                "create_time": ct, "bytes": declared,
+            }
+            if extra:
+                rec.update(extra)
+            ctx.ledger["assets"][md5] = rec
+            ctx.mark(key, md5, ct)
+            if unresolved:
+                ctx.summary["unresolved"] += 1
+            else:
+                ctx.daily["skipped"] += 1
+                ctx.summary["skipped"] += 1
+
+        if ext in ctx.skip_ext:
+            _skip_file("ext_denied")
+            continue
+        if ctx.ext_allow and ext not in ctx.ext_allow:
+            _skip_file("ext_not_allowed")
+            continue
+
+        # 通道选择：agent 覆盖不到（格式或体积）则转 precise；无凭据时明确记因不静默丢
+        if ext in AGENT_SUPPORTED_EXT and (not declared or declared <= AGENT_MAX_BYTES):
+            channel = "agent"
+        elif ctx.token_ok:
+            channel = "precise"
+        else:
+            _skip_file("agent_unsupported" if ext not in AGENT_SUPPORTED_EXT else "oversize")
+            continue
+
+        limit = AGENT_MAX_BYTES if channel == "agent" else ctx.precise_max_bytes
+        if declared and declared > limit:
+            _skip_file("oversize", extra={"channel": channel})
+            continue
+
+        entry = hl_files.get(md5)
+        if not entry:
+            _skip_file("missing_source", unresolved=True)
+            continue
+
+        src, how = resolve_source(ctx.files_root, dir2id, entry, title)
+        if not src:
+            _skip_file(f"unresolved:{how}", unresolved=True)
+            continue
+
+        if ctx.args.dry_run:
+            log(f"[DRY] {chat} lid={lid} {ext} {declared}B {src.name} ({how})")
+            ctx.processed += 1
+            continue
+
+        ctx.processed += 1
+        stage_dir = ctx.staging_root / md5
+        out_dir = ctx.out_root / ctx.today / md5
+        try:
+            staged, sha, size = stage_file(src, stage_dir, declared or entry[3])
+        except Exception as e:  # noqa: BLE001
+            ctx.ledger["assets"][md5] = {
+                "md5": md5, "state": STATE_FAILED, "deny_reason": "staging",
+                "detail": str(e)[:200], "ext": ext, "name": title,
+                "chat": chat, "local_id": lid, "create_time": ct,
+            }
+            ctx.mark(key, md5, ct)
+            ctx.summary["failed"] += 1
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            continue
+
+        payload, rc = call_mineru_chunked(
+            staged, out_dir, src.name, ctx.args.lang, ctx.args.timeout,
+            mode=channel, token_file=ctx.token_file,
+        )
+        state = payload.get("state") or STATE_FAILED
+        if rc == EXIT_PAGE_LIMIT and state != "ready":
+            state = STATE_SKIPPED
+            payload["deny_reason"] = "page_limit"
+        if rc == EXIT_NO_CREDENTIAL:
+            state = STATE_SKIPPED
+            payload["deny_reason"] = "no_credential"
+        prev_attempts = int((ctx.ledger["assets"].get(md5) or {}).get("attempts") or 0)
+        rec = {
+            "md5": md5, "sha256": sha, "ext": ext, "name": title,
+            "chat": chat, "local_id": lid, "create_time": ct, "bytes": size,
+            "source_kind": how, "state": state, "attempts": prev_attempts + 1,
+            "channel": channel,
+            "deny_reason": payload.get("deny_reason"),
+            "detail": payload.get("detail"),
+            "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
+            "elapsed_s": payload.get("elapsed_s"),
+        }
+        if state == STATE_READY:
+            rec["md_path"] = payload.get("md_path")
+            rec["chars"] = payload.get("chars")
+            rec["text_head"] = (out_dir / "full.md").read_text(encoding="utf-8", errors="replace")[:ctx.max_chars]
+            charge_kind(ctx.daily, "file", 1, size)
+            ctx.summary["ready"] += 1
+            ctx.ledger["assets"][md5] = rec
+            ctx.ledger["by_message"][key] = md5
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            log(f"[OK] {src.name} -> {out_dir}/full.md ({rec['chars']} chars, {rec['elapsed_s']}s)")
+            continue
+
+        if state == "skipped":
+            ctx.daily["skipped"] += 1
+            ctx.summary["skipped"] += 1
+            ctx.ledger["assets"][md5] = rec
+            ctx.mark(key, md5, ct)
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            log(f"[SKIP] {src.name}: {rec['deny_reason']}")
+            continue
+
+        # 可重试类错误不落终态，下轮再试
+        reason = str(payload.get("deny_reason") or "")
+        retryable = (
+            reason.startswith("mineru:8")
+            or reason in ("network", "timeout", "upload", "download", "throttled")
+        )
+        if retryable:
+            rec["state"] = "pending"
+        else:
+            ctx.summary["failed"] += 1
+        ctx.ledger["assets"][md5] = rec
+        ctx.mark(key, md5, ct)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        log(f"[WARN] {src.name}: {rec['deny_reason']} {rec.get('detail') or ''}")
+
+
+def _process_voices(ctx: _MediaRunContext) -> None:
+    """Ingest WeChat native ASR transcriptions for voice messages."""
+    v_window = int((ctx.policy.get("readiness") or {}).get("max_pending_age_s") or 1800)
+    v_ready = v_pending = v_skipped = 0
+    now_ts = time.time()
+    for chat, lid, ct, packed in iter_voice_messages(ctx.decrypted, ctx.allow_md5, ctx.since):
+        key = f"{chat}|{lid}"
+        vkey = hashlib.md5(f"voice|{chat}|{lid}".encode()).hexdigest()
+        text = extract_voice_text(packed)
+        if text:
+            ctx.ledger["assets"][vkey] = {
+                "md5": vkey, "kind": "voice", "chat": chat, "local_id": lid,
+                "create_time": ct, "state": STATE_READY, "channel": "wechat-asr",
+                "chars": len(text), "text_head": text[:ctx.max_chars],
+                "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
+            }
+            ctx.mark(key, vkey, ct)
+            v_ready += 1
+            log(f"[VOICE] {chat} lid={lid} -> {len(text)} 字")
+        elif now_ts - ct > v_window:
+            # 已过等待窗口仍无转写：落终态，避免永久挂住水位
+            ctx.ledger["assets"][vkey] = {
+                "md5": vkey, "kind": "voice", "chat": chat, "local_id": lid,
+                "create_time": ct, "state": STATE_SKIPPED,
+                "deny_reason": "voice_not_transcribed",
+            }
+            ctx.mark(key, vkey, ct)
+            v_skipped += 1
+        else:
+            # 保持 pending：转写到达后下一轮自动转 ready
+            prev = ctx.ledger["assets"].get(vkey) or {}
+            ctx.ledger["assets"][vkey] = {
+                "md5": vkey, "kind": "voice", "chat": chat, "local_id": lid,
+                "create_time": ct, "state": STATE_PENDING,
+                "deny_reason": "voice_awaiting_transcription",
+                "attempts": int(prev.get("attempts") or 0),
+            }
+            ctx.ledger["by_message"].setdefault(key, vkey)
+            v_pending += 1
+    ctx.summary["voice_ready"] = v_ready
+    ctx.summary["voice_pending"] = v_pending
+    ctx.summary["voice_skipped"] = v_skipped
+    log(f"[VOICE] ready={v_ready} pending={v_pending} skipped={v_skipped}")
+
+
+def _record_image_outcome(
+    ctx: _MediaRunContext,
+    asset_id: str,
+    key: str,
+    anchor: dict[str, Any],
+    ct: int,
+    *,
+    state: str,
+    deny_reason: str,
+    attempts: int | None = None,
+    summary_bucket: str | None = None,
+    advance_watermark: bool = True,
+) -> None:
+    """Persist an image skip/failed/pending record and link its message anchor."""
+    rec: dict[str, Any] = {
+        "asset_id": asset_id, "kind": "image", "state": state,
+        "deny_reason": deny_reason, "anchor": anchor, "create_time": ct,
+    }
+    if attempts is not None:
+        rec["attempts"] = attempts
+    ctx.ledger["assets"][asset_id] = rec
+    if advance_watermark:
+        ctx.mark(key, asset_id, ct)
+    else:
+        ctx.ledger["by_message"].setdefault(key, asset_id)
+    ctx.ledger.setdefault("anchors", {})[key] = anchor
+    if summary_bucket:
+        ctx.summary[summary_bucket] += 1
+
+
+def _run_image_ocr(
+    final_data: bytes,
+    sha256_hex: str,
+    ocr_enabled: bool,
+    ocr_providers: tuple[str, ...],
+    ocr_timeout: int,
+) -> dict[str, Any]:
+    """Run local OCR on decrypted image bytes if enabled."""
+    ocr_record: dict[str, Any] = {
+        "status": "skipped", "text": "", "provider": "none",
+        "lang": "", "confidence": None, "version": 1, "sha256": sha256_hex,
+    }
+    if not ocr_enabled:
+        return ocr_record
+    try:
+        import wechat_ocr
+    except ImportError:
+        wechat_ocr = None
+    if not wechat_ocr:
+        ocr_record["status"] = "unavailable"
+        return ocr_record
+    try:
+        ores = wechat_ocr.ocr_image(final_data, providers=ocr_providers, timeout=ocr_timeout)
+        return {
+            "status": ores.status, "text": ores.text, "provider": ores.provider,
+            "lang": ores.lang, "confidence": ores.confidence, "version": 1, "sha256": sha256_hex,
+        }
+    except Exception as e:  # noqa: BLE001
+        return {
+            "status": "failed", "text": "", "provider": "none",
+            "lang": "", "confidence": None, "version": 1, "sha256": sha256_hex,
+            "error": str(e)[:200],
+        }
+
+
+def _process_images(ctx: _MediaRunContext, wechat_image: Any, image_keys: Any) -> None:
+    """Decrypt V2 AES+XOR images, convert WXGF if needed, run OCR, and export."""
+    img_cfg = ctx.policy.get("image") or {}
+    max_pixels = int(img_cfg.get("max_pixels") or 50_000_000)
+    wxgf_animated = (img_cfg.get("wxgf") or {}).get("animated", "skip")
+    ocr_cfg = img_cfg.get("ocr") or {}
+    ocr_enabled = bool(ocr_cfg.get("enabled", True))
+    ocr_providers = tuple(ocr_cfg.get("providers", ["rapidocr", "tesseract"]))
+    ocr_timeout = int(ocr_cfg.get("timeout", 60))
+    img_pending_window = int((ctx.policy.get("readiness") or {}).get("max_pending_age_s") or 1800)
+    img_max_retries = int((ctx.policy.get("readiness") or {}).get("max_parse_retries") or 2)
+
+    dir2id_img, hl_images = load_image_hardlink(ctx.decrypted)
+    now_ts = time.time()
+
+    for chat, lid, ct, sender, img_info in iter_image_messages(ctx.decrypted, ctx.allow_md5, ctx.since):
+        if ctx.processed >= ctx.max_items:
+            log("[INFO] 达到本轮 max_items 上限，收工。")
+            break
+        key = f"{chat}|{lid}"
+        if kind_used(ctx.daily, "image") >= ctx.budgets["image"]:
+            defer_for_budget(ctx.ledger, "image", key, ct, ctx.summary)
+            log("[INFO] 今日图片预算用尽，收工。")
+            break
+
+        raw_md5 = img_info.get("md5", "")
+        if not raw_md5:
+            ctx.mark(key, None, ct)
+            ctx.summary["skipped"] += 1
+            continue
+
+        asset_id = clean_asset_id(raw_md5)
+        anchor = {
+            "chat_id": chat, "chat_name": resolve_chat_name(chat, ctx.vault),
+            "local_id": lid, "ts": ct, "sender": sender,
+        }
+
+        existing = ctx.ledger["assets"].get(asset_id)
+        if existing and existing.get("state") in (STATE_READY, STATE_SKIPPED, STATE_FAILED):
+            if existing.get("state") == STATE_READY and "text_head" not in existing:
+                ocr_info = existing.get("ocr") or {}
+                if ocr_info.get("status") == "ready" and ocr_info.get("text"):
+                    raw_ocr = str(ocr_info["text"]).strip()
+                    existing["text_head"] = (raw_ocr[:2000] + "…") if len(raw_ocr) > 2000 else raw_ocr
+                else:
+                    existing["text_head"] = ""
+            ctx.mark(key, asset_id, ct)
+            ctx.ledger.setdefault("anchors", {})[key] = anchor
+            ctx.summary["skipped"] += 1
+            continue
+
+        if existing and existing.get("state") == STATE_PENDING:
+            if int(existing.get("attempts") or 0) >= img_max_retries:
+                existing["state"] = STATE_FAILED
+                existing["deny_reason"] = "retries_exhausted"
+                ctx.mark(key, asset_id, ct)
+                ctx.ledger.setdefault("anchors", {})[key] = anchor
+                ctx.summary["failed"] += 1
+                continue
+
+        hl_entry = hl_images.get(asset_id) or hl_images.get(raw_md5)
+        month = (dir2id_img.get(hl_entry[1]) or dir2id_img.get(hl_entry[2])) if hl_entry else None
+        disk_asset_id = clean_asset_id(hl_entry[0]) if hl_entry else asset_id
+
+        chat_hash = hashlib.md5(chat.encode("utf-8")).hexdigest()
+        candidates, how = find_image_dat(ctx.attach_root, ctx.cache_root, chat_hash, month, disk_asset_id)
+        if not candidates and disk_asset_id != asset_id:
+            candidates, how = find_image_dat(ctx.attach_root, ctx.cache_root, chat_hash, month, asset_id)
+        asset_id = disk_asset_id
+
+        existing = ctx.ledger["assets"].get(asset_id)
+        if existing and existing.get("state") in (STATE_READY, STATE_SKIPPED, STATE_FAILED):
+            ctx.mark(key, asset_id, ct)
+            ctx.ledger.setdefault("anchors", {})[key] = anchor
+            ctx.summary["skipped"] += 1
+            continue
+
+        if not candidates:
+            if how.startswith("unresolved:ambiguous"):
+                _record_image_outcome(
+                    ctx, asset_id, key, anchor, ct,
+                    state=STATE_SKIPPED, deny_reason=how, summary_bucket="unresolved",
+                )
+            elif now_ts - ct < img_pending_window:
+                prev_att = int((existing or {}).get("attempts") or 0)
+                _record_image_outcome(
+                    ctx, asset_id, key, anchor, ct,
+                    state=STATE_PENDING, deny_reason="image_not_on_disk",
+                    attempts=prev_att + 1, advance_watermark=False,
+                )
+            else:
+                _record_image_outcome(
+                    ctx, asset_id, key, anchor, ct,
+                    state=STATE_SKIPPED, deny_reason="missing_source", summary_bucket="skipped",
+                )
+            continue
+
+        best_dat = rank_image_variants(candidates)[0]
+        quality = quality_of_path(best_dat)
+        variant = variant_of_path(best_dat)
+        rel_dat_str = (
+            str(best_dat.relative_to(ctx.account_dir))
+            if (ctx.account_dir and best_dat.is_relative_to(ctx.account_dir))
+            else str(best_dat)
+        )
+
+        if ctx.args.dry_run:
+            log(f"[DRY] Image {chat} lid={lid} {asset_id} {best_dat.name} ({how}, {quality})")
+            ctx.processed += 1
+            continue
+
+        if not wechat_image:
+            _record_image_outcome(
+                ctx, asset_id, key, anchor, ct,
+                state=STATE_SKIPPED, deny_reason="skipped:decryptor_unavailable", summary_bucket="skipped",
+            )
+            continue
+        if not image_keys:
+            _record_image_outcome(
+                ctx, asset_id, key, anchor, ct,
+                state=STATE_SKIPPED, deny_reason="missing_keys", summary_bucket="skipped",
+            )
+            continue
+
+        dec = wechat_image.decrypt_dat(best_dat, image_keys)
+        if not dec or not dec.data:
+            prev_att = int((existing or {}).get("attempts") or 0)
+            _record_image_outcome(
+                ctx, asset_id, key, anchor, ct,
+                state=STATE_FAILED, deny_reason="decrypt_failed",
+                attempts=prev_att + 1, summary_bucket="failed",
+            )
+            continue
+
+        width, height = dec.width, dec.height
+        if width and height and (width * height > max_pixels):
+            _record_image_outcome(
+                ctx, asset_id, key, anchor, ct,
+                state=STATE_SKIPPED, deny_reason="max_pixels_exceeded", summary_bucket="skipped",
+            )
+            continue
+
+        final_data = dec.data
+        final_fmt = (dec.fmt or "jpg").lower()
+        if final_fmt == "wxgf":
+            staging_png = ctx.staging_root / f"{asset_id}.png"
+            staging_png.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                ok, is_anim = wechat_image.convert_wxgf(dec.data, staging_png, animated=wxgf_animated)
+                if is_anim and wxgf_animated == "skip":
+                    _record_image_outcome(
+                        ctx, asset_id, key, anchor, ct,
+                        state=STATE_SKIPPED, deny_reason="skipped:animated", summary_bucket="skipped",
+                    )
+                    continue
+                if not ok or not staging_png.is_file():
+                    _record_image_outcome(
+                        ctx, asset_id, key, anchor, ct,
+                        state=STATE_FAILED, deny_reason="wxgf_convert_failed", summary_bucket="failed",
+                    )
+                    continue
+                final_data = staging_png.read_bytes()
+                final_fmt = "png"
+            finally:
+                if staging_png.exists():
+                    staging_png.unlink()
+
+        sha256_hex = hashlib.sha256(final_data).hexdigest()
+        ocr_record = _run_image_ocr(final_data, sha256_hex, ocr_enabled, ocr_providers, ocr_timeout)
+
+        date_dir = ctx.out_root / ctx.today / asset_id
+        date_dir.mkdir(parents=True, exist_ok=True)
+        export_file = date_dir / f"image.{final_fmt}"
+        export_file.write_bytes(final_data)
+
+        vault_media_dir = ctx.vault / "media" / asset_id
+        vault_media_dir.mkdir(parents=True, exist_ok=True)
+        _link_or_copy(export_file, vault_media_dir / f"image.{final_fmt}")
+
+        if ocr_record.get("status") == "ready" and ocr_record.get("text"):
+            raw_ocr = str(ocr_record["text"]).strip()
+            text_head = (raw_ocr[:2000] + "…") if len(raw_ocr) > 2000 else raw_ocr
+        else:
+            text_head = ""
+
+        ctx.ledger["assets"][asset_id] = {
+            "asset_id": asset_id, "kind": "image",
+            "quality": getattr(dec, "quality", None) or quality,
+            "format": final_fmt, "width": width, "height": height,
+            "bytes": len(final_data), "sha256": sha256_hex,
+            "text_head": text_head,
+            "path": f"media/{asset_id}/image.{final_fmt}",
+            "url": f"/api/wechat/media/{asset_id}/image.{final_fmt}",
+            "anchor": anchor, "source": {"dat": rel_dat_str, "variant": variant},
+            "ocr": ocr_record, "state": STATE_READY,
+            "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
+        }
+        ctx.mark(key, asset_id, ct)
+        ctx.ledger.setdefault("anchors", {})[key] = anchor
+        charge_kind(ctx.daily, "image", 1, len(final_data))
+        ctx.summary["ready"] += 1
+        ctx.processed += 1
+        log(f"[OK] Image {chat} lid={lid} {asset_id} -> {export_file} "
+            f"({len(final_data)}B, ocr={ocr_record['status']})")
+
+
+def _record_video_skip(
+    ctx: _MediaRunContext,
+    asset_id: str,
+    key: str,
+    anchor: dict[str, Any],
+    v_info: dict[str, Any],
+    existing: dict[str, Any] | None,
+    ct: int,
+    *,
+    deny_reason: str,
+    size_bytes: int,
+    source: str,
+    fmt: str = "mp4",
+) -> None:
+    """Persist a skipped video record and advance watermark."""
+    ctx.ledger["assets"][asset_id] = {
+        "md5": asset_id, "kind": "video", "state": STATE_SKIPPED,
+        "deny_reason": deny_reason, "format": fmt, "bytes": size_bytes,
+        "duration_s": int(v_info.get("playlength") or 0) or None,
+        "width": None, "height": None, "path": None, "thumb": None,
+        "anchor": anchor, "source": source, "create_time": ct,
+        "attempts": int((existing or {}).get("attempts") or 0) + 1,
+        "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
+    }
+    ctx.mark(key, asset_id, ct)
+    ctx.ledger.setdefault("anchors", {})[key] = anchor
+    ctx.summary["skipped"] += 1
+
+
+def _extract_video_thumbnail(
+    export_video: Path,
+    date_dir: Path,
+    vault_media_dir: Path,
+    today: str,
+    asset_id: str,
+    thumb_src: Path | None,
+    thumb_mode: str,
+    keep_thumb: bool,
+    wechat_image: Any,
+    image_keys: Any,
+    ffmpeg_bin: str | None,
+    ffmpeg_timeout: int,
+) -> tuple[str | None, str | None]:
+    """Extract or decrypt a video thumbnail and return (thumb_rel_path, thumb_error)."""
+    if not keep_thumb:
+        return None, None
+
+    thumb_rel_path: str | None = None
+    thumb_error: str | None = None
+
+    # 1. WeChat native thumbnail (preferred when mode is auto/wechat)
+    if thumb_mode in ("auto", "wechat") and thumb_src and thumb_src.is_file() and wechat_image and image_keys:
+        dec_thumb = wechat_image.decrypt_dat(thumb_src, image_keys)
+        if dec_thumb and dec_thumb.data:
+            thumb_export = date_dir / "thumb.jpg"
+            thumb_export.write_bytes(dec_thumb.data)
+            thumb_rel_path = f"media/{today}/{asset_id}/thumb.jpg"
+            _link_or_copy(thumb_export, vault_media_dir / "thumb.jpg")
+
+    # 2. ffmpeg frame extraction fallback (if mode is auto or ffmpeg)
+    need_ffmpeg = (thumb_mode == "auto" and thumb_rel_path is None) or thumb_mode == "ffmpeg"
+    if not need_ffmpeg:
+        return thumb_rel_path, thumb_error
+    if not ffmpeg_bin:
+        return None, "no_ffmpeg"
+
+    thumb_export = date_dir / "thumb.jpg"
+    cmd = [
+        ffmpeg_bin, "-nostdin", "-loglevel", "error", "-ss", "1",
+        "-i", str(export_video), "-frames:v", "1",
+        "-vf", "scale='min(720,iw)':-2", "-y", str(thumb_export),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=ffmpeg_timeout)
+        if res.returncode == 0 and thumb_export.is_file():
+            thumb_rel_path = f"media/{today}/{asset_id}/thumb.jpg"
+            _link_or_copy(thumb_export, vault_media_dir / "thumb.jpg")
+        else:
+            thumb_error = "failed"
+    except subprocess.TimeoutExpired:
+        thumb_error = "timeout"
+    except Exception:  # noqa: BLE001
+        thumb_error = "failed"
+    return thumb_rel_path, thumb_error
+
+
+def _process_videos(ctx: _MediaRunContext, wechat_image: Any, image_keys: Any) -> None:
+    """Export plaintext MP4 videos, parse dimensions/duration, and attach thumbnails."""
+    video_cfg = ctx.policy.get("video") or {}
+    video_max_bytes = int(video_cfg.get("max_bytes") or 524_288_000)
+    video_copy_mode = str(video_cfg.get("copy_mode") or "copy")
+    keep_thumb = bool(video_cfg.get("keep_thumb", True))
+    thumb_cfg = video_cfg.get("thumbnail") or {}
+    thumb_mode = str(thumb_cfg.get("mode") or "auto").lower()
+    ffmpeg_timeout = int(thumb_cfg.get("ffmpeg_timeout") or 20)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    video_root = (
+        Path(ctx.policy["wechat_video_root"]).expanduser()
+        if ctx.policy.get("wechat_video_root")
+        else ((ctx.account_dir / "msg" / "video") if ctx.account_dir else None)
+    )
+    dir2id_video, hl_video = load_video_hardlink(ctx.decrypted)
+    video_skip_ext = {e for e in ctx.skip_ext if e not in ("mp4", "mov")}
+
+    for chat, lid, ct, sender, v_info in iter_video_messages(ctx.decrypted, ctx.allow_md5, ctx.since):
+        if ctx.processed >= ctx.max_items:
+            log("[INFO] 达到本轮 max_items 上限，收工。")
+            break
+        key = f"{chat}|{lid}"
+        if kind_used(ctx.daily, "video") >= ctx.budgets["video"]:
+            defer_for_budget(ctx.ledger, "video", key, ct, ctx.summary)
+            log("[INFO] 今日视频预算用尽，收工。")
+            break
+
+        raw_md5 = v_info.get("md5", "")
+        if not raw_md5:
+            ctx.mark(key, None, ct)
+            ctx.summary["skipped"] += 1
+            continue
+
+        asset_id = clean_asset_id(raw_md5)
+        anchor = {
+            "chat_id": chat, "chat_name": resolve_chat_name(chat, ctx.vault),
+            "local_id": lid, "ts": ct, "sender": sender,
+        }
+        existing = ctx.ledger["assets"].get(asset_id)
+        if existing and existing.get("state") in (STATE_READY, STATE_SKIPPED, STATE_FAILED):
+            ctx.mark(key, asset_id, ct)
+            ctx.ledger.setdefault("anchors", {})[key] = anchor
+            ctx.summary["skipped"] += 1
+            continue
+
+        decl_len = int(v_info.get("length") or 0)
+        if decl_len > video_max_bytes:
+            _record_video_skip(
+                ctx, asset_id, key, anchor, v_info, existing, ct,
+                deny_reason="oversize", size_bytes=decl_len, source="probe",
+            )
+            continue
+
+        hl_entry = hl_video.get(asset_id)
+        month = (dir2id_video.get(hl_entry[1]) or dir2id_video.get(hl_entry[2])) if hl_entry else None
+        chat_hash = hashlib.md5(chat.encode("utf-8")).hexdigest()
+        src_file: Path | None = None
+        thumb_src: Path | None = None
+        how = "probe"
+
+        if hl_entry and video_root and month and re.fullmatch(r"\d{4}-\d{2}", month):
+            p = video_root / month / hl_entry[0]
+            if p.is_file():
+                src_file = p
+                how = "hardlink"
+        if not src_file:
+            src_file, thumb_src, p_how = find_video_source(video_root, ctx.attach_root, chat_hash, month, asset_id)
+            how = "probe" if src_file else p_how
+
+        if not src_file or not src_file.is_file():
+            _record_video_skip(
+                ctx, asset_id, key, anchor, v_info, existing, ct,
+                deny_reason="missing_source", size_bytes=decl_len or 0, source=how,
+            )
+            continue
+
+        actual_size = src_file.stat().st_size
+        if actual_size > video_max_bytes:
+            _record_video_skip(
+                ctx, asset_id, key, anchor, v_info, existing, ct,
+                deny_reason="oversize", size_bytes=actual_size, source=how,
+            )
+            continue
+
+        ext = src_file.suffix.lstrip(".").lower()
+        if ext in video_skip_ext:
+            _record_video_skip(
+                ctx, asset_id, key, anchor, v_info, existing, ct,
+                deny_reason="ext_denied", size_bytes=actual_size, source=how, fmt=ext,
+            )
+            continue
+
+        head = b""
+        try:
+            with open(src_file, "rb") as fh:
+                head = fh.read(32)
+        except OSError:
+            pass
+
+        is_plaintext_mp4 = (
+            (len(head) >= 8 and head[4:8] == b"ftyp")
+            or (wechat_image and wechat_image.detect_format(head) in ("mp4", "mov"))
+        )
+        # 本机实测 Linux 微信视频均为明文 MP4；非明文或 V1/V2 .dat 均记为未验证跳过。
+        if not is_plaintext_mp4:
+            _record_video_skip(
+                ctx, asset_id, key, anchor, v_info, existing, ct,
+                deny_reason="encrypted_video_unverified", size_bytes=actual_size, source=how,
+            )
+            continue
+
+        date_dir = ctx.out_root / ctx.today / asset_id
+        date_dir.mkdir(parents=True, exist_ok=True)
+        export_video = date_dir / "video.mp4"
+        if video_copy_mode == "hardlink":
+            _link_or_copy(src_file, export_video, overwrite=True)
+        else:
+            shutil.copy2(src_file, export_video)
+
+        vault_media_dir = ctx.vault / "media" / asset_id
+        vault_media_dir.mkdir(parents=True, exist_ok=True)
+        _link_or_copy(export_video, vault_media_dir / "video.mp4")
+
+        w, h, dur = None, None, None
+        if wechat_image and hasattr(wechat_image, "parse_mp4_metadata"):
+            try:
+                with open(export_video, "rb") as fh:
+                    mp4_head = fh.read(1024 * 1024)
+                w, h, dur = wechat_image.parse_mp4_metadata(mp4_head)
+            except Exception:  # noqa: BLE001
+                pass
+
+        thumb_rel_path, thumb_error = _extract_video_thumbnail(
+            export_video, date_dir, vault_media_dir, ctx.today, asset_id,
+            thumb_src, thumb_mode, keep_thumb, wechat_image, image_keys, ffmpeg_bin, ffmpeg_timeout,
+        )
+
+        ctx.ledger["assets"][asset_id] = {
+            "md5": asset_id, "kind": "video", "state": STATE_READY,
+            "deny_reason": None, "format": "mp4", "bytes": actual_size,
+            "duration_s": dur or int(v_info.get("playlength") or 0) or None,
+            "width": w, "height": h,
+            "path": f"media/{ctx.today}/{asset_id}/video.mp4",
+            "thumb": thumb_rel_path, "thumb_error": thumb_error,
+            "anchor": anchor,
+            "source": "hardlink" if how == "hardlink" else "probe",
+            "create_time": ct,
+            "attempts": int((existing or {}).get("attempts") or 0) + 1,
+            "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
+        }
+        ctx.mark(key, asset_id, ct)
+        ctx.ledger.setdefault("anchors", {})[key] = anchor
+        charge_kind(ctx.daily, "video", 1, actual_size)
+        ctx.summary["ready"] += 1
+        ctx.processed += 1
+        log(f"[OK] Video {chat} lid={lid} {asset_id} -> {export_video} ({actual_size}B)")
 
 
 def main() -> int:
@@ -1008,996 +1775,117 @@ def main() -> int:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_fh = lock_path.open("w")
     try:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        log("[INFO] 已有 worker 在运行，跳过本轮。")
-        return 0
-    decrypted = resolve_decrypted(vault)
-    if not (decrypted / "message").is_dir():
-        log(f"[ERROR] 解密库不可用：{decrypted}")
-        lock_fh.close()
-        return 1
-
-    ledger_path = vault / "state" / "media_ledger.json"
-    ledger = load_ledger(ledger_path)
-    today = datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d")
-    daily = ledger["daily"].setdefault(today, {"parsed": 0, "skipped": 0, "bytes": 0, "by_kind": {}})
-
-    budgets = resolve_kind_budgets(policy)
-    budget = budgets["file"]
-    max_items = args.max_items if args.max_items is not None else int(policy.get("max_items_per_run") or 10)
-    precise_cfg = policy.get("precise") or {}
-    precise_max_bytes = int(precise_cfg.get("max_bytes") or PRECISE_MAX_BYTES)
-    token_file = precise_cfg.get("token_file")
-    token_ok = bool(precise_cfg.get("enabled", True)) and precise_token_available(token_file)
-    ext_allow = {e.lower().lstrip(".") for e in policy.get("file_ext_allow") or []}
-    skip_ext = {e.lower().lstrip(".") for e in policy.get("skip_ext") or []}
-    render_cfg = policy.get("render") or {}
-    max_chars = int(render_cfg.get("max_chars_per_doc") or 4000)
-
-    files_root = discover_wechat_files_root(policy.get("wechat_files_glob") or DEFAULT_WECHAT_GLOB)
-    if not files_root and kinds.get("file"):
-        log("[ERROR] 未找到微信接收文件目录（msg/file）。")
-        return 1
-
-    account_dir = (
-        Path(policy["wechat_account_dir"]).expanduser()
-        if policy.get("wechat_account_dir")
-        else (files_root.parent.parent if files_root else None)
-    )
-    attach_root = (
-        Path(policy["wechat_attach_root"]).expanduser()
-        if policy.get("wechat_attach_root")
-        else ((account_dir / "msg" / "attach") if account_dir else None)
-    )
-    cache_root = (
-        Path(policy["wechat_cache_root"]).expanduser()
-        if policy.get("wechat_cache_root")
-        else ((account_dir / "cache") if account_dir else None)
-    )
-    wxid = policy.get("wxid") or (account_dir.name if account_dir else "")
-    log(f"[INFO] files_root={files_root}  attach_root={attach_root}  vault={vault}  allow={allow}")
-    dir2id, hl_files = load_hardlink(decrypted)
-    allow_md5 = {hashlib.md5(c.encode()).hexdigest() for c in allow}
-
-    lookback = int(policy.get("lookback_hours") or 72) * 3600
-    initial_days = int(policy.get("initial_since_days") or 7)
-    wm = int(ledger.get("watermark") or 0)
-    # 首次运行不做全历史回溯：只从最近 N 天开始，且按时间倒序（新内容优先）
-    if args.since_days is not None:
-        since = int(time.time()) - int(args.since_days) * 86400
-    else:
-        since = (wm - lookback) if wm else int(time.time()) - initial_days * 86400
-    since = max(0, since)
-    log(f"[INFO] since={datetime.fromtimestamp(since, SHANGHAI_TZ).isoformat()}  "
-        f"budget=file:{kind_used(daily, 'file')}/{budgets['file']} image:{kind_used(daily, 'image')}/{budgets['image']} video:{kind_used(daily, 'video')}/{budgets['video']}  max_items={max_items}  "
-        f"precise_token={'available' if token_ok else 'unavailable'}")
-
-    staging_root = vault / "staging" / "media"
-    out_root = vault / "exports" / "media"
-    processed = 0
-    settled_max = since
-    summary = {"ready": 0, "skipped": 0, "failed": 0, "unresolved": 0}
-
-    def mark(key: str, value, ts: int) -> None:
-        """登记消息→资产映射，并把已结算水位推进到该消息时间。"""
-        nonlocal settled_max
-        ledger["by_message"][key] = value
-        if ts > settled_max:
-            settled_max = ts
-
-    file_iter = (iter_file_messages(decrypted, allow_md5, since)
-                 if kinds.get("file") else iter(()))
-    for chat, lid, ct, text in file_iter:
-        if processed >= max_items:
-            log("[INFO] 达到本轮 max_items 上限，收工。")
-            break
-        key = f"{chat}|{lid}"
-        if kind_used(daily, "file") >= budgets["file"]:
-            defer_for_budget(ledger, "file", key, ct, summary)
-            log("[INFO] 今日文件预算用尽，收工。")
-            break
-
-        m_md5 = re.search(r"<md5>([0-9a-f]{32})</md5>", text)
-        m_title = re.search(r"<title>(.*?)</title>", text, re.S)
-        m_ext = re.search(r"<fileext>(.*?)</fileext>", text)
-        m_len = re.search(r"<totallen>(\d+)</totallen>", text)
-        md5 = (m_md5.group(1) if m_md5 else "").lower()
-        title = (m_title.group(1).strip() if m_title else "")
-        ext = (m_ext.group(1).strip().lower() if m_ext else "")
-        ext = re.sub(r"[^a-z0-9]", "", ext)
-        declared = int(m_len.group(1)) if m_len else 0
-        key = f"{chat}|{lid}"
-
-        if not md5:
-            mark(key, None, ct)
-            summary["skipped"] += 1
-            continue
-
-        existing = ledger["assets"].get(md5)
-        if existing and existing.get("state") in (STATE_READY, STATE_SKIPPED, STATE_FAILED):
-            mark(key, md5, ct)
-            summary["skipped"] += 1
-            continue
-        if existing and existing.get("state") == "pending":
-            max_retries = int((policy.get("readiness") or {}).get("max_parse_retries") or 2)
-            if int(existing.get("attempts") or 0) >= max_retries:
-                existing["state"] = STATE_FAILED
-                existing["deny_reason"] = "retries_exhausted"
-                mark(key, md5, ct)
-                summary["failed"] += 1
-                continue
-
-        if ext in skip_ext:
-            ledger["assets"][md5] = {"md5": md5, "state": STATE_SKIPPED, "deny_reason": "ext_denied",
-                                     "ext": ext, "name": title, "chat": chat, "local_id": lid,
-                                     "create_time": ct, "bytes": declared}
-            mark(key, md5, ct)
-            daily["skipped"] += 1
-            summary["skipped"] += 1
-            continue
-        if ext_allow and ext not in ext_allow:
-            ledger["assets"][md5] = {"md5": md5, "state": STATE_SKIPPED, "deny_reason": "ext_not_allowed",
-                                     "ext": ext, "name": title, "chat": chat, "local_id": lid,
-                                     "create_time": ct, "bytes": declared}
-            mark(key, md5, ct)
-            daily["skipped"] += 1
-            summary["skipped"] += 1
-            continue
-        # 通道选择：agent 覆盖不到（格式或体积）则转 precise；无凭据时明确记因不静默丢
-        if ext in AGENT_SUPPORTED_EXT and (not declared or declared <= AGENT_MAX_BYTES):
-            channel = "agent"
-        elif token_ok:
-            channel = "precise"
-        else:
-            reason = "agent_unsupported" if ext not in AGENT_SUPPORTED_EXT else "oversize"
-            ledger["assets"][md5] = {"md5": md5, "state": STATE_SKIPPED, "deny_reason": reason,
-                                     "ext": ext, "name": title, "chat": chat, "local_id": lid,
-                                     "create_time": ct, "bytes": declared}
-            mark(key, md5, ct)
-            daily["skipped"] += 1
-            summary["skipped"] += 1
-            continue
-        limit = AGENT_MAX_BYTES if channel == "agent" else precise_max_bytes
-        if declared and declared > limit:
-            ledger["assets"][md5] = {"md5": md5, "state": STATE_SKIPPED, "deny_reason": "oversize",
-                                     "ext": ext, "name": title, "chat": chat, "local_id": lid,
-                                     "create_time": ct, "bytes": declared, "channel": channel}
-            mark(key, md5, ct)
-            daily["skipped"] += 1
-            summary["skipped"] += 1
-            continue
-
-        entry = hl_files.get(md5)
-        if not entry:
-            ledger["assets"][md5] = {"md5": md5, "state": STATE_SKIPPED, "deny_reason": "missing_source",
-                                     "ext": ext, "name": title, "chat": chat, "local_id": lid,
-                                     "create_time": ct, "bytes": declared}
-            mark(key, md5, ct)
-            summary["unresolved"] += 1
-            continue
-
-        src, how = resolve_source(files_root, dir2id, entry, title)
-        if not src:
-            ledger["assets"][md5] = {"md5": md5, "state": STATE_SKIPPED,
-                                     "deny_reason": f"unresolved:{how}",
-                                     "ext": ext, "name": title, "chat": chat, "local_id": lid,
-                                     "create_time": ct, "bytes": declared}
-            mark(key, md5, ct)
-            summary["unresolved"] += 1
-            continue
-
-        if args.dry_run:
-            log(f"[DRY] {chat} lid={lid} {ext} {declared}B {src.name} ({how})")
-            processed += 1
-            continue
-
-        processed += 1
-        stage_dir = staging_root / md5
-        out_dir = out_root / today / md5
         try:
-            staged, sha, size = stage_file(src, stage_dir, declared or entry[3])
-        except Exception as e:  # noqa: BLE001
-            ledger["assets"][md5] = {"md5": md5, "state": STATE_FAILED, "deny_reason": "staging",
-                                     "detail": str(e)[:200], "ext": ext, "name": title,
-                                     "chat": chat, "local_id": lid, "create_time": ct}
-            mark(key, md5, ct)
-            summary["failed"] += 1
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            continue
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("[INFO] 已有 worker 在运行，跳过本轮。")
+            return 0
 
-        payload, rc = call_mineru_chunked(staged, out_dir, src.name, args.lang, args.timeout,
-                                          mode=channel, token_file=token_file)
-        state = payload.get("state") or STATE_FAILED
-        if rc == EXIT_PAGE_LIMIT and state != "ready":
-            state = STATE_SKIPPED
-            payload["deny_reason"] = "page_limit"
-        if rc == EXIT_NO_CREDENTIAL:
-            state = STATE_SKIPPED
-            payload["deny_reason"] = "no_credential"
-        prev_attempts = int((ledger["assets"].get(md5) or {}).get("attempts") or 0)
-        rec = {
-            "md5": md5, "sha256": sha, "ext": ext, "name": title,
-            "chat": chat, "local_id": lid, "create_time": ct, "bytes": size,
-            "source_kind": how, "state": state, "attempts": prev_attempts + 1,
-            "channel": channel,
-            "deny_reason": payload.get("deny_reason"),
-            "detail": payload.get("detail"),
-            "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
-            "elapsed_s": payload.get("elapsed_s"),
-        }
-        if state == STATE_READY:
-            rec["md_path"] = payload.get("md_path")
-            rec["chars"] = payload.get("chars")
-            rec["text_head"] = (out_dir / "full.md").read_text(encoding="utf-8", errors="replace")[:max_chars]
-            charge_kind(daily, "file", 1, size)
-            summary["ready"] += 1
-        else:
-            if state == "skipped":
-                daily["skipped"] += 1
-                summary["skipped"] += 1
-                ledger["assets"][md5] = rec
-                mark(key, md5, ct)
-                shutil.rmtree(stage_dir, ignore_errors=True)
-                log(f"[SKIP] {src.name}: {rec['deny_reason']}")
-                continue
-            # 可重试类错误不落终态，下轮再试
-            reason = str(payload.get("deny_reason") or "")
-            retryable = (
-                reason.startswith("mineru:8")
-                or reason in ("network", "timeout", "upload", "download", "throttled")
-            )
-            if retryable:
-                rec["state"] = "pending"
-            else:
-                summary["failed"] += 1
-            ledger["assets"][md5] = rec
-            mark(key, md5, ct)
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            log(f"[WARN] {src.name}: {rec['deny_reason']} {rec.get('detail') or ''}")
-            continue
+        decrypted = resolve_decrypted(vault)
+        if not (decrypted / "message").is_dir():
+            log(f"[ERROR] 解密库不可用：{decrypted}")
+            return 1
 
-        ledger["assets"][md5] = rec
-        ledger["by_message"][key] = md5
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        log(f"[OK] {src.name} -> {out_dir}/full.md ({rec['chars']} chars, {rec['elapsed_s']}s)")
+        ledger_path = vault / "state" / "media_ledger.json"
+        ledger = load_ledger(ledger_path)
+        today = datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d")
+        daily = ledger["daily"].setdefault(today, {"parsed": 0, "skipped": 0, "bytes": 0, "by_kind": {}})
 
-    # ── 语音：读微信自带转写（零成本、零外部依赖、无网络请求）──────────────
-    if policy.get("kinds", {}).get("voice"):
-        v_window = int((policy.get("readiness") or {}).get("max_pending_age_s") or 1800)
-        v_ready = v_pending = v_skipped = 0
-        now_ts = time.time()
-        for chat, lid, ct, packed in iter_voice_messages(decrypted, allow_md5, since):
-            key = f"{chat}|{lid}"
-            vkey = hashlib.md5(f"voice|{chat}|{lid}".encode()).hexdigest()
-            text = extract_voice_text(packed)
-            if text:
-                ledger["assets"][vkey] = {
-                    "md5": vkey, "kind": "voice", "chat": chat, "local_id": lid,
-                    "create_time": ct, "state": STATE_READY, "channel": "wechat-asr",
-                    "chars": len(text), "text_head": text[:max_chars],
-                    "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
-                }
-                mark(key, vkey, ct)
-                v_ready += 1
-                log(f"[VOICE] {chat} lid={lid} -> {len(text)} 字")
-            elif now_ts - ct > v_window:
-                # 已过等待窗口仍无转写：落终态，避免永久挂住水位
-                ledger["assets"][vkey] = {
-                    "md5": vkey, "kind": "voice", "chat": chat, "local_id": lid,
-                    "create_time": ct, "state": STATE_SKIPPED,
-                    "deny_reason": "voice_not_transcribed",
-                }
-                mark(key, vkey, ct)
-                v_skipped += 1
-            else:
-                # 保持 pending：转写到达后下一轮自动转 ready
-                prev = ledger["assets"].get(vkey) or {}
-                ledger["assets"][vkey] = {
-                    "md5": vkey, "kind": "voice", "chat": chat, "local_id": lid,
-                    "create_time": ct, "state": STATE_PENDING,
-                    "deny_reason": "voice_awaiting_transcription",
-                    "attempts": int(prev.get("attempts") or 0),
-                }
-                ledger["by_message"].setdefault(key, vkey)
-                v_pending += 1
-        summary["voice_ready"] = v_ready
-        summary["voice_pending"] = v_pending
-        summary["voice_skipped"] = v_skipped
-        log(f"[VOICE] ready={v_ready} pending={v_pending} skipped={v_skipped}")
+        budgets = resolve_kind_budgets(policy)
+        max_items = args.max_items if args.max_items is not None else int(policy.get("max_items_per_run") or 10)
+        precise_cfg = policy.get("precise") or {}
+        token_file = precise_cfg.get("token_file")
+        token_ok = bool(precise_cfg.get("enabled", True)) and precise_token_available(token_file)
 
-    # ── 图片：离线 V2 AES+XOR 解密 + 变体择优 + 本地 OCR ──────────────────
-    if kinds.get("image"):
-        img_cfg = policy.get("image") or {}
-        max_pixels = int(img_cfg.get("max_pixels") or 50_000_000)
-        wxgf_cfg = img_cfg.get("wxgf") or {}
-        wxgf_animated = wxgf_cfg.get("animated", "skip")
-        ocr_cfg = img_cfg.get("ocr") or {}
-        ocr_enabled = bool(ocr_cfg.get("enabled", True))
-        ocr_providers = tuple(ocr_cfg.get("providers", ["rapidocr", "tesseract"]))
-        ocr_timeout = int(ocr_cfg.get("timeout", 60))
-        img_pending_window = int((policy.get("readiness") or {}).get("max_pending_age_s") or 1800)
-        img_max_retries = int((policy.get("readiness") or {}).get("max_parse_retries") or 2)
+        files_root = discover_wechat_files_root(policy.get("wechat_files_glob") or DEFAULT_WECHAT_GLOB)
+        if not files_root and kinds.get("file"):
+            log("[ERROR] 未找到微信接收文件目录（msg/file）。")
+            return 1
 
-        dir2id_img, hl_images = load_image_hardlink(decrypted)
-
-        try:
-            import wechat_image
-        except ImportError:
-            wechat_image = None
-
-        image_keys = None
-        if wechat_image and account_dir:
-            try:
-                image_keys = wechat_image.resolve_keys(
-                    account_dir,
-                    wxid,
-                    templates=None,
-                    allow_sudo=bool(img_cfg.get("allow_sudo_memscan", False)),
-                    cache_path=vault / "state" / "image_keys.json",
-                )
-            except Exception as e:  # noqa: BLE001
-                log(f"[WARN] resolve_keys 失败: {type(e).__name__}: {e}")
-
-        now_ts = time.time()
-        for chat, lid, ct, sender, img_info in iter_image_messages(decrypted, allow_md5, since):
-            if processed >= max_items:
-                log("[INFO] 达到本轮 max_items 上限，收工。")
-                break
-            key = f"{chat}|{lid}"
-            if kind_used(daily, "image") >= budgets["image"]:
-                defer_for_budget(ledger, "image", key, ct, summary)
-                log("[INFO] 今日图片预算用尽，收工。")
-                break
-
-            key = f"{chat}|{lid}"
-            raw_md5 = img_info.get("md5", "")
-            if not raw_md5:
-                mark(key, None, ct)
-                summary["skipped"] += 1
-                continue
-
-            asset_id = clean_asset_id(raw_md5)
-            chat_name = resolve_chat_name(chat, vault)
-            anchor = {
-                "chat_id": chat,
-                "chat_name": chat_name,
-                "local_id": lid,
-                "ts": ct,
-                "sender": sender,
-            }
-
-            existing = ledger["assets"].get(asset_id)
-            if existing and existing.get("state") in (STATE_READY, STATE_SKIPPED, STATE_FAILED):
-                if existing.get("state") == STATE_READY and "text_head" not in existing:
-                    ocr_info = existing.get("ocr") or {}
-                    if ocr_info.get("status") == "ready" and ocr_info.get("text"):
-                        raw_ocr = str(ocr_info["text"]).strip()
-                        existing["text_head"] = (raw_ocr[:2000] + "…") if len(raw_ocr) > 2000 else raw_ocr
-                    else:
-                        existing["text_head"] = ""
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            if existing and existing.get("state") == STATE_PENDING:
-                attempts = int(existing.get("attempts") or 0)
-                if attempts >= img_max_retries:
-                    existing["state"] = STATE_FAILED
-                    existing["deny_reason"] = "retries_exhausted"
-                    mark(key, asset_id, ct)
-                    ledger.setdefault("anchors", {})[key] = anchor
-                    summary["failed"] += 1
-                    continue
-
-            hl_entry = hl_images.get(asset_id) or hl_images.get(raw_md5)
-            month = None
-            disk_asset_id = asset_id
-            if hl_entry:
-                disk_asset_id = clean_asset_id(hl_entry[0])
-                month = dir2id_img.get(hl_entry[1]) or dir2id_img.get(hl_entry[2])
-
-            chat_hash = hashlib.md5(chat.encode("utf-8")).hexdigest()
-            candidates, how = find_image_dat(attach_root, cache_root, chat_hash, month, disk_asset_id)
-            if not candidates and disk_asset_id != asset_id:
-                candidates, how = find_image_dat(attach_root, cache_root, chat_hash, month, asset_id)
-            asset_id = disk_asset_id
-
-            existing = ledger["assets"].get(asset_id)
-            if existing and existing.get("state") in (STATE_READY, STATE_SKIPPED, STATE_FAILED):
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-            if not candidates:
-                if how.startswith("unresolved:ambiguous"):
-                    rec = {
-                        "asset_id": asset_id, "kind": "image", "state": STATE_SKIPPED,
-                        "deny_reason": how, "anchor": anchor, "create_time": ct,
-                    }
-                    ledger["assets"][asset_id] = rec
-                    mark(key, asset_id, ct)
-                    ledger.setdefault("anchors", {})[key] = anchor
-                    summary["unresolved"] += 1
-                    continue
-
-                if now_ts - ct < img_pending_window:
-                    prev_att = int((existing or {}).get("attempts") or 0)
-                    rec = {
-                        "asset_id": asset_id, "kind": "image", "state": STATE_PENDING,
-                        "deny_reason": "image_not_on_disk", "attempts": prev_att + 1,
-                        "anchor": anchor, "create_time": ct,
-                    }
-                    ledger["assets"][asset_id] = rec
-                    ledger["by_message"].setdefault(key, asset_id)
-                    ledger.setdefault("anchors", {})[key] = anchor
-                    continue
-                else:
-                    rec = {
-                        "asset_id": asset_id, "kind": "image", "state": STATE_SKIPPED,
-                        "deny_reason": "missing_source", "anchor": anchor, "create_time": ct,
-                    }
-                    ledger["assets"][asset_id] = rec
-                    mark(key, asset_id, ct)
-                    ledger.setdefault("anchors", {})[key] = anchor
-                    summary["skipped"] += 1
-                    continue
-
-            ranked = rank_image_variants(candidates)
-            best_dat = ranked[0]
-            quality = quality_of_path(best_dat)
-            variant = variant_of_path(best_dat)
-            rel_dat_str = (
-                str(best_dat.relative_to(account_dir))
-                if (account_dir and best_dat.is_relative_to(account_dir))
-                else str(best_dat)
-            )
-
-            if args.dry_run:
-                log(f"[DRY] Image {chat} lid={lid} {asset_id} {best_dat.name} ({how}, {quality})")
-                processed += 1
-                continue
-
-            if not wechat_image:
-                rec = {
-                    "asset_id": asset_id, "kind": "image", "state": STATE_SKIPPED,
-                    "deny_reason": "skipped:decryptor_unavailable", "anchor": anchor, "create_time": ct,
-                }
-                ledger["assets"][asset_id] = rec
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            if not image_keys:
-                rec = {
-                    "asset_id": asset_id, "kind": "image", "state": STATE_SKIPPED,
-                    "deny_reason": "missing_keys", "anchor": anchor, "create_time": ct,
-                }
-                ledger["assets"][asset_id] = rec
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            dec = wechat_image.decrypt_dat(best_dat, image_keys)
-            if not dec or not dec.data:
-                prev_att = int((existing or {}).get("attempts") or 0)
-                rec = {
-                    "asset_id": asset_id, "kind": "image", "state": STATE_FAILED,
-                    "deny_reason": "decrypt_failed", "attempts": prev_att + 1,
-                    "anchor": anchor, "create_time": ct,
-                }
-                ledger["assets"][asset_id] = rec
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["failed"] += 1
-                continue
-
-            width = dec.width
-            height = dec.height
-            if width and height and (width * height > max_pixels):
-                rec = {
-                    "asset_id": asset_id, "kind": "image", "state": STATE_SKIPPED,
-                    "deny_reason": "max_pixels_exceeded", "anchor": anchor, "create_time": ct,
-                }
-                ledger["assets"][asset_id] = rec
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            final_data = dec.data
-            final_fmt = (dec.fmt or "jpg").lower()
-            if final_fmt == "wxgf":
-                staging_png = staging_root / f"{asset_id}.png"
-                staging_png.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    ok, is_anim = wechat_image.convert_wxgf(dec.data, staging_png, animated=wxgf_animated)
-                    if is_anim and wxgf_animated == "skip":
-                        rec = {
-                            "asset_id": asset_id, "kind": "image", "state": STATE_SKIPPED,
-                            "deny_reason": "skipped:animated", "anchor": anchor, "create_time": ct,
-                        }
-                        ledger["assets"][asset_id] = rec
-                        mark(key, asset_id, ct)
-                        ledger.setdefault("anchors", {})[key] = anchor
-                        summary["skipped"] += 1
-                        continue
-                    if not ok or not staging_png.is_file():
-                        rec = {
-                            "asset_id": asset_id, "kind": "image", "state": STATE_FAILED,
-                            "deny_reason": "wxgf_convert_failed", "anchor": anchor, "create_time": ct,
-                        }
-                        ledger["assets"][asset_id] = rec
-                        mark(key, asset_id, ct)
-                        ledger.setdefault("anchors", {})[key] = anchor
-                        summary["failed"] += 1
-                        continue
-                    final_data = staging_png.read_bytes()
-                    final_fmt = "png"
-                finally:
-                    if staging_png.exists():
-                        staging_png.unlink()
-
-            sha256_hex = hashlib.sha256(final_data).hexdigest()
-            ocr_record = {
-                "status": "skipped",
-                "text": "",
-                "provider": "none",
-                "lang": "",
-                "confidence": None,
-                "version": 1,
-                "sha256": sha256_hex,
-            }
-            if ocr_enabled:
-                try:
-                    import wechat_ocr
-                except ImportError:
-                    wechat_ocr = None
-
-                if not wechat_ocr:
-                    ocr_record["status"] = "unavailable"
-                else:
-                    try:
-                        ores = wechat_ocr.ocr_image(final_data, providers=ocr_providers, timeout=ocr_timeout)
-                        ocr_record = {
-                            "status": ores.status,
-                            "text": ores.text,
-                            "provider": ores.provider,
-                            "lang": ores.lang,
-                            "confidence": ores.confidence,
-                            "version": 1,
-                            "sha256": sha256_hex,
-                        }
-                    except Exception as e:  # noqa: BLE001
-                        ocr_record = {
-                            "status": "failed",
-                            "text": "",
-                            "provider": "none",
-                            "lang": "",
-                            "confidence": None,
-                            "version": 1,
-                            "sha256": sha256_hex,
-                            "error": str(e)[:200],
-                        }
-
-            date_dir = out_root / today / asset_id
-            date_dir.mkdir(parents=True, exist_ok=True)
-            export_file = date_dir / f"image.{final_fmt}"
-            export_file.write_bytes(final_data)
-
-            vault_media_dir = vault / "media" / asset_id
-            vault_media_dir.mkdir(parents=True, exist_ok=True)
-            vault_media_file = vault_media_dir / f"image.{final_fmt}"
-            if not vault_media_file.exists():
-                try:
-                    os.link(export_file, vault_media_file)
-                except OSError:
-                    shutil.copy2(export_file, vault_media_file)
-            if ocr_record.get("status") == "ready" and ocr_record.get("text"):
-                raw_ocr = str(ocr_record["text"]).strip()
-                text_head = (raw_ocr[:2000] + "…") if len(raw_ocr) > 2000 else raw_ocr
-            else:
-                text_head = ""
-
-            rec = {
-                "asset_id": asset_id,
-                "kind": "image",
-                "quality": getattr(dec, "quality", None) or quality,
-                "format": final_fmt,
-                "width": width,
-                "height": height,
-                "bytes": len(final_data),
-                "sha256": sha256_hex,
-                "text_head": text_head,
-                "path": f"media/{asset_id}/image.{final_fmt}",
-                "url": f"/api/wechat/media/{asset_id}/image.{final_fmt}",
-                "anchor": anchor,
-                "source": {"dat": rel_dat_str, "variant": variant},
-                "ocr": ocr_record,
-                "state": STATE_READY,
-                "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
-            }
-            ledger["assets"][asset_id] = rec
-            mark(key, asset_id, ct)
-            ledger.setdefault("anchors", {})[key] = anchor
-            charge_kind(daily, "image", 1, len(final_data))
-            summary["ready"] += 1
-            processed += 1
-            log(f"[OK] Image {chat} lid={lid} {asset_id} -> {export_file} "
-                f"({len(final_data)}B, ocr={ocr_record['status']})")
-    if kinds.get("video"):
-        video_cfg = policy.get("video") or {}
-        video_max_bytes = int(video_cfg.get("max_bytes") or 524_288_000)
-        video_copy_mode = str(video_cfg.get("copy_mode") or "copy")
-        keep_thumb = bool(video_cfg.get("keep_thumb", True))
-        thumb_cfg = video_cfg.get("thumbnail") or {}
-        thumb_mode = str(thumb_cfg.get("mode") or "auto").lower()
-        ffmpeg_timeout = int(thumb_cfg.get("ffmpeg_timeout") or 20)
-        ffmpeg_bin = shutil.which("ffmpeg")
-        video_root = (
-            Path(policy["wechat_video_root"]).expanduser()
-            if policy.get("wechat_video_root")
-            else ((account_dir / "msg" / "video") if account_dir else None)
+        account_dir = (
+            Path(policy["wechat_account_dir"]).expanduser()
+            if policy.get("wechat_account_dir")
+            else (files_root.parent.parent if files_root else None)
         )
-        dir2id_video, hl_video = load_video_hardlink(decrypted)
+        attach_root = (
+            Path(policy["wechat_attach_root"]).expanduser()
+            if policy.get("wechat_attach_root")
+            else ((account_dir / "msg" / "attach") if account_dir else None)
+        )
+        cache_root = (
+            Path(policy["wechat_cache_root"]).expanduser()
+            if policy.get("wechat_cache_root")
+            else ((account_dir / "cache") if account_dir else None)
+        )
+        wxid = policy.get("wxid") or (account_dir.name if account_dir else "")
+        log(f"[INFO] files_root={files_root}  attach_root={attach_root}  vault={vault}  allow={allow}")
 
-        try:
-            import wechat_image
-        except ImportError:
-            wechat_image = None
+        lookback = int(policy.get("lookback_hours") or 72) * 3600
+        initial_days = int(policy.get("initial_since_days") or 7)
+        wm = int(ledger.get("watermark") or 0)
+        # 首次运行不做全历史回溯：只从最近 N 天开始，且按时间倒序（新内容优先）
+        if args.since_days is not None:
+            since = int(time.time()) - int(args.since_days) * 86400
+        else:
+            since = (wm - lookback) if wm else int(time.time()) - initial_days * 86400
+        since = max(0, since)
+        log(
+            f"[INFO] since={datetime.fromtimestamp(since, SHANGHAI_TZ).isoformat()}  "
+            f"budget=file:{kind_used(daily, 'file')}/{budgets['file']} "
+            f"image:{kind_used(daily, 'image')}/{budgets['image']} "
+            f"video:{kind_used(daily, 'video')}/{budgets['video']}  "
+            f"max_items={max_items}  precise_token={'available' if token_ok else 'unavailable'}"
+        )
 
-        image_keys = None
-        if wechat_image and account_dir:
-            try:
-                image_keys = wechat_image.resolve_keys(
-                    account_dir,
-                    wxid,
-                    templates=None,
-                    allow_sudo=bool((policy.get("image") or {}).get("allow_sudo_memscan", False)),
-                    cache_path=vault / "state" / "image_keys.json",
-                )
-            except Exception as e:  # noqa: BLE001
-                log(f"[WARN] resolve_keys 失败: {type(e).__name__}: {e}")
+        ctx = _MediaRunContext(
+            args=args,
+            policy=policy,
+            vault=vault,
+            decrypted=decrypted,
+            ledger=ledger,
+            daily=daily,
+            budgets=budgets,
+            max_items=max_items,
+            since=since,
+            today=today,
+            allow_md5={hashlib.md5(c.encode()).hexdigest() for c in allow},
+            files_root=files_root,
+            account_dir=account_dir,
+            attach_root=attach_root,
+            cache_root=cache_root,
+            wxid=wxid,
+            staging_root=vault / "staging" / "media",
+            out_root=vault / "exports" / "media",
+            skip_ext={e.lower().lstrip(".") for e in policy.get("skip_ext") or []},
+            ext_allow={e.lower().lstrip(".") for e in policy.get("file_ext_allow") or []},
+            max_chars=int((policy.get("render") or {}).get("max_chars_per_doc") or 4000),
+            token_file=token_file,
+            token_ok=token_ok,
+            precise_max_bytes=int(precise_cfg.get("max_bytes") or PRECISE_MAX_BYTES),
+            settled_max=since,
+        )
 
-        now_ts = time.time()
-        for chat, lid, ct, sender, v_info in iter_video_messages(decrypted, allow_md5, since):
-            if processed >= max_items:
-                log("[INFO] 达到本轮 max_items 上限，收工。")
-                break
-            key = f"{chat}|{lid}"
-            if kind_used(daily, "video") >= budgets["video"]:
-                defer_for_budget(ledger, "video", key, ct, summary)
-                log("[INFO] 今日视频预算用尽，收工。")
-                break
+        if kinds.get("file"):
+            _process_files(ctx)
+        if kinds.get("voice"):
+            _process_voices(ctx)
 
-            key = f"{chat}|{lid}"
-            raw_md5 = v_info.get("md5", "")
-            if not raw_md5:
-                mark(key, None, ct)
-                summary["skipped"] += 1
-                continue
+        if kinds.get("image") or kinds.get("video"):
+            wechat_image = _load_wechat_image()
+            image_keys = _resolve_image_keys(wechat_image, policy, account_dir, wxid, vault)
+            if kinds.get("image"):
+                _process_images(ctx, wechat_image, image_keys)
+            if kinds.get("video"):
+                _process_videos(ctx, wechat_image, image_keys)
 
-            asset_id = clean_asset_id(raw_md5)
-            chat_name = resolve_chat_name(chat, vault)
-            anchor = {
-                "chat_id": chat,
-                "chat_name": chat_name,
-                "local_id": lid,
-                "ts": ct,
-                "sender": sender,
-            }
-
-            existing = ledger["assets"].get(asset_id)
-            if existing and existing.get("state") in (STATE_READY, STATE_SKIPPED, STATE_FAILED):
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            # Check XML declared length
-            decl_len = int(v_info.get("length") or 0)
-            if decl_len > video_max_bytes:
-                rec = {
-                    "md5": asset_id, "kind": "video", "state": STATE_SKIPPED,
-                    "deny_reason": "oversize", "format": "mp4", "bytes": decl_len,
-                    "duration_s": int(v_info.get("playlength") or 0) or None,
-                    "width": None, "height": None,
-                    "path": None, "thumb": None,
-                    "anchor": anchor, "source": "probe", "create_time": ct,
-                    "attempts": int((existing or {}).get("attempts") or 0) + 1,
-                    "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
-                }
-                ledger["assets"][asset_id] = rec
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            hl_entry = hl_video.get(asset_id)
-            month = None
-            hl_fn = None
-            if hl_entry:
-                hl_fn = hl_entry[0]
-                month = dir2id_video.get(hl_entry[1]) or dir2id_video.get(hl_entry[2])
-
-            chat_hash = hashlib.md5(chat.encode("utf-8")).hexdigest()
-            src_file: Path | None = None
-            thumb_src: Path | None = None
-            how = "probe"
-
-            if hl_entry and video_root and month and re.fullmatch(r"\d{4}-\d{2}", month):
-                p = video_root / month / hl_fn
-                if p.is_file():
-                    src_file = p
-                    how = "hardlink"
-            if not src_file:
-                src_file, thumb_src, p_how = find_video_source(
-                    video_root, attach_root, chat_hash, month, asset_id
-                )
-                if src_file:
-                    how = "probe"
-                else:
-                    how = p_how
-
-            if not src_file or not src_file.is_file():
-                rec = {
-                    "md5": asset_id, "kind": "video", "state": STATE_SKIPPED,
-                    "deny_reason": "missing_source", "format": "mp4",
-                    "bytes": decl_len or 0,
-                    "duration_s": int(v_info.get("playlength") or 0) or None,
-                    "width": None, "height": None,
-                    "path": None, "thumb": None,
-                    "anchor": anchor, "source": how, "create_time": ct,
-                    "attempts": int((existing or {}).get("attempts") or 0) + 1,
-                    "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
-                }
-                ledger["assets"][asset_id] = rec
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            # File exists on disk: inspect size and format
-            actual_size = src_file.stat().st_size
-            if actual_size > video_max_bytes:
-                rec = {
-                    "md5": asset_id, "kind": "video", "state": STATE_SKIPPED,
-                    "deny_reason": "oversize", "format": "mp4", "bytes": actual_size,
-                    "duration_s": int(v_info.get("playlength") or 0) or None,
-                    "width": None, "height": None,
-                    "path": None, "thumb": None,
-                    "anchor": anchor, "source": how, "create_time": ct,
-                    "attempts": int((existing or {}).get("attempts") or 0) + 1,
-                    "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
-                }
-                ledger["assets"][asset_id] = rec
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            video_skip_ext = {e for e in skip_ext if e not in ("mp4", "mov")}
-            ext = src_file.suffix.lstrip(".").lower()
-            if ext in video_skip_ext:
-                rec = {
-                    "md5": asset_id, "kind": "video", "state": STATE_SKIPPED,
-                    "deny_reason": "ext_denied", "format": ext, "bytes": actual_size,
-                    "duration_s": int(v_info.get("playlength") or 0) or None,
-                    "width": None, "height": None,
-                    "path": None, "thumb": None,
-                    "anchor": anchor, "source": how, "create_time": ct,
-                    "attempts": int((existing or {}).get("attempts") or 0) + 1,
-                    "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
-                }
-                ledger["assets"][asset_id] = rec
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            # Check if file is plaintext mp4 or encrypted .dat
-            head = b""
-            try:
-                with open(src_file, "rb") as fh:
-                    head = fh.read(32)
-            except OSError:
-                pass
-
-            is_plaintext_mp4 = (
-                (len(head) >= 8 and head[4:8] == b"ftyp")
-                or (
-                    wechat_image
-                    and wechat_image.detect_format(head) in ("mp4", "mov")
-                )
-            )
-            is_dat_v1_v2 = (
-                head.startswith(b"\x07\x08V2")
-                or head.startswith(b"\x07\x08V1")
-            )
-
-            # 本机实测实证（2026-10-27，样本 146 个视频）：
-            # Linux 微信接收的视频文件均为明文 MP4
-            # （偏移 4 字节为 66747970 即 'ftyp'），无加密容器。
-            # 以下分支保留作为防御性兼容。
-            if not is_plaintext_mp4 and is_dat_v1_v2:
-                # 加密视频 .dat 容器：保留降级兼容路径（实测未命中）
-                rec = {
-                    "md5": asset_id, "kind": "video", "state": STATE_SKIPPED,
-                    "deny_reason": "encrypted_video_unverified",
-                    "format": "mp4",
-                    "bytes": actual_size,
-                    "duration_s": int(v_info.get("playlength") or 0) or None,
-                    "width": None, "height": None,
-                    "path": None, "thumb": None,
-                    "anchor": anchor, "source": how, "create_time": ct,
-                    "attempts": int((existing or {}).get("attempts") or 0) + 1,
-                    "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
-                }
-                ledger["assets"][asset_id] = rec
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            if not is_plaintext_mp4:
-                # Unknown binary format
-                rec = {
-                    "md5": asset_id, "kind": "video", "state": STATE_SKIPPED,
-                    "deny_reason": "encrypted_video_unverified", "format": "mp4",
-                    "bytes": actual_size,
-                    "duration_s": int(v_info.get("playlength") or 0) or None,
-                    "width": None, "height": None,
-                    "path": None, "thumb": None,
-                    "anchor": anchor, "source": how, "create_time": ct,
-                    "attempts": int((existing or {}).get("attempts") or 0) + 1,
-                    "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
-                }
-                ledger["assets"][asset_id] = rec
-                mark(key, asset_id, ct)
-                ledger.setdefault("anchors", {})[key] = anchor
-                summary["skipped"] += 1
-                continue
-
-            # Plaintext MP4: stage/export
-            date_dir = out_root / today / asset_id
-            date_dir.mkdir(parents=True, exist_ok=True)
-            export_video = date_dir / "video.mp4"
-
-            if video_copy_mode == "hardlink":
-                try:
-                    if export_video.exists():
-                        export_video.unlink()
-                    os.link(src_file, export_video)
-                except OSError:
-                    shutil.copy2(src_file, export_video)
-            else:
-                shutil.copy2(src_file, export_video)
-            vault_media_dir = vault / "media" / asset_id
-            vault_media_dir.mkdir(parents=True, exist_ok=True)
-            vault_video = vault_media_dir / "video.mp4"
-            if not vault_video.exists():
-                try:
-                    os.link(export_video, vault_video)
-                except OSError:
-                    shutil.copy2(export_video, vault_video)
-
-            # Parse metadata
-            w, h, dur = None, None, None
-            if wechat_image and hasattr(wechat_image, "parse_mp4_metadata"):
-                try:
-                    with open(export_video, "rb") as fh:
-                        mp4_head = fh.read(1024 * 1024)
-                    w, h, dur = wechat_image.parse_mp4_metadata(mp4_head)
-                except Exception:
-                    pass
-
-            final_duration = dur or int(v_info.get("playlength") or 0) or None
-            final_width = w
-            final_height = h
-
-            # Handle thumbnail
-            thumb_rel_path: str | None = None
-            thumb_error: str | None = None
-
-            # 1. WeChat native thumbnail (preferred when mode is auto/wechat)
-            if keep_thumb and thumb_mode in ("auto", "wechat") and thumb_src:
-                if thumb_src.is_file() and wechat_image and image_keys:
-                    dec_thumb = wechat_image.decrypt_dat(thumb_src, image_keys)
-                    if dec_thumb and dec_thumb.data:
-                        thumb_export = date_dir / "thumb.jpg"
-                        thumb_export.write_bytes(dec_thumb.data)
-                        thumb_rel_path = f"media/{today}/{asset_id}/thumb.jpg"
-                        vault_thumb = vault_media_dir / "thumb.jpg"
-                        if not vault_thumb.exists():
-                            try:
-                                os.link(thumb_export, vault_thumb)
-                            except OSError:
-                                shutil.copy2(thumb_export, vault_thumb)
-
-            # 2. ffmpeg frame extraction fallback (if mode is auto or ffmpeg)
-            need_ffmpeg = (
-                keep_thumb
-                and (
-                    (thumb_mode == "auto" and thumb_rel_path is None)
-                    or thumb_mode == "ffmpeg"
-                )
-            )
-            if need_ffmpeg:
-                if not ffmpeg_bin:
-                    thumb_error = "no_ffmpeg"
-                else:
-                    thumb_export = date_dir / "thumb.jpg"
-                    cmd = [
-                        ffmpeg_bin,
-                        "-nostdin",
-                        "-loglevel", "error",
-                        "-ss", "1",
-                        "-i", str(export_video),
-                        "-frames:v", "1",
-                        "-vf", "scale='min(720,iw)':-2",
-                        "-y", str(thumb_export),
-                    ]
-                    try:
-                        res = subprocess.run(
-                            cmd,
-                            capture_output=True,
-                            timeout=ffmpeg_timeout,
-                        )
-                        if res.returncode == 0 and thumb_export.is_file():
-                            thumb_rel_path = (
-                                f"media/{today}/{asset_id}/thumb.jpg"
-                            )
-                            vault_thumb = vault_media_dir / "thumb.jpg"
-                            if not vault_thumb.exists():
-                                try:
-                                    os.link(thumb_export, vault_thumb)
-                                except OSError:
-                                    shutil.copy2(thumb_export, vault_thumb)
-                        else:
-                            thumb_error = "failed"
-                    except subprocess.TimeoutExpired:
-                        thumb_error = "timeout"
-                    except Exception:
-                        thumb_error = "failed"
-            rel_video_path = f"media/{today}/{asset_id}/video.mp4"
-
-            rec = {
-                "md5": asset_id,
-                "kind": "video",
-                "state": STATE_READY,
-                "deny_reason": None,
-                "format": "mp4",
-                "bytes": actual_size,
-                "duration_s": final_duration,
-                "width": final_width,
-                "height": final_height,
-                "path": rel_video_path,
-                "thumb": thumb_rel_path,
-                "thumb_error": thumb_error,
-                "anchor": anchor,
-                "source": "hardlink" if how == "hardlink" else "probe",
-                "create_time": ct,
-                "attempts": int((existing or {}).get("attempts") or 0) + 1,
-                "parsed_at": datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds"),
-            }
-            ledger["assets"][asset_id] = rec
-            mark(key, asset_id, ct)
-            ledger.setdefault("anchors", {})[key] = anchor
-            charge_kind(daily, "video", 1, actual_size)
-            summary["ready"] += 1
-            processed += 1
-            log(f"[OK] Video {chat} lid={lid} {asset_id} -> {export_video} ({actual_size}B)")
-
-    ledger["watermark"] = max(int(ledger.get("watermark") or 0), settled_max)
-    ledger["updated_at"] = datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
-    if not args.dry_run:
-        save_json_atomic(ledger_path, ledger)
-    log(f"[DONE] {summary} daily={daily} watermark={ledger['watermark']}")
-    lock_fh.close()
-    return 0
+        ledger["watermark"] = max(int(ledger.get("watermark") or 0), ctx.settled_max)
+        ledger["updated_at"] = datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
+        if not args.dry_run:
+            save_json_atomic(ledger_path, ledger)
+        log(f"[DONE] {ctx.summary} daily={daily} watermark={ledger['watermark']}")
+        return 0
+    finally:
+        lock_fh.close()
 
 
 if __name__ == "__main__":
