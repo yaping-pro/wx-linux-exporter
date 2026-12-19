@@ -4,13 +4,35 @@ No third-party dependencies.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
-from typing import Any
+from typing import Any, Iterator
 
 LEDGER_SCHEMA = 1
+
+
+@contextmanager
+def open_ro_db(
+    path: Path | str,
+    timeout: float = 5.0,
+    immutable: bool = True,
+) -> Iterator[sqlite3.Connection]:
+    """Open a SQLite database read-only and guarantee connection close."""
+    p = Path(path)
+    mode = "mode=ro&immutable=1" if immutable else "mode=ro"
+    try:
+        uri = f"{p.resolve().as_uri()}?{mode}"
+        con = sqlite3.connect(uri, timeout=timeout, uri=True)
+    except Exception:  # noqa: BLE001
+        con = sqlite3.connect(str(p), timeout=timeout)
+    try:
+        yield con
+    finally:
+        con.close()
 
 
 def migrate(ledger: dict[str, Any]) -> dict[str, Any]:

@@ -24,6 +24,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import search_sns  # noqa: E402
 import wechat_export_api  # noqa: E402
+import wx_store  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "wx-linux-exporter-mcp"
@@ -60,47 +61,32 @@ def analyze_group_noise(
     n2id: dict[int, str] = {}
 
     for shard in wechat_export_api.message_db_paths(vault_dir):
-        con: sqlite3.Connection | None = None
         try:
-            uri = f"{shard.resolve().as_uri()}?mode=ro&immutable=1"
-            con = sqlite3.connect(
-                uri, timeout=wechat_export_api.SQLITE_BUSY_TIMEOUT_SEC, uri=True
-            )
-        except Exception:
-            try:
-                con = sqlite3.connect(
-                    str(shard), timeout=wechat_export_api.SQLITE_BUSY_TIMEOUT_SEC
-                )
-            except Exception:
-                continue
-        try:
-            has_tbl = con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                (table_name,),
-            ).fetchone()
-            if not has_tbl:
-                continue
-            has_n2id = con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Name2Id'"
-            ).fetchone()
-            if has_n2id:
-                for r in con.execute("SELECT rowid, user_name FROM Name2Id"):
-                    if r[1]:
-                        n2id[int(r[0])] = str(r[1])
-            rows = con.execute(
-                f"SELECT local_type, real_sender_id, create_time, "
-                f"message_content, compress_content "
-                f"FROM [{table_name}] "
-                f"WHERE (local_type & 0xFFFFFFFF) != 10000 "
-                f"ORDER BY create_time DESC LIMIT ?",
-                (pol.sample_limit,),
-            ).fetchall()
-            break
+            with wx_store.open_ro_db(shard, timeout=wechat_export_api.SQLITE_BUSY_TIMEOUT_SEC) as con:
+                has_tbl = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (table_name,),
+                ).fetchone()
+                if not has_tbl:
+                    continue
+                has_n2id = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Name2Id'"
+                ).fetchone()
+                if has_n2id:
+                    for r in con.execute("SELECT rowid, user_name FROM Name2Id"):
+                        if r[1]:
+                            n2id[int(r[0])] = str(r[1])
+                rows = con.execute(
+                    f"SELECT local_type, real_sender_id, create_time, "
+                    f"message_content, compress_content "
+                    f"FROM [{table_name}] "
+                    f"WHERE (local_type & 0xFFFFFFFF) != 10000 "
+                    f"ORDER BY create_time DESC LIMIT ?",
+                    (pol.sample_limit,),
+                ).fetchall()
+                break
         except sqlite3.Error:
             continue
-        finally:
-            if con is not None:
-                con.close()
 
     total_msgs = len(rows)
     if total_msgs < pol.min_msgs:
@@ -172,36 +158,25 @@ def _discover_chat_ids(vault_dir: Path) -> list[str]:
 
     seen: set[str] = set()
     for shard in wechat_export_api.message_db_paths(vault_dir):
-        con: sqlite3.Connection | None = None
         try:
-            uri = f"{shard.resolve().as_uri()}?mode=ro&immutable=1"
-            con = sqlite3.connect(uri, timeout=wechat_export_api.SQLITE_BUSY_TIMEOUT_SEC, uri=True)
-        except Exception:
-            try:
-                con = sqlite3.connect(str(shard), timeout=wechat_export_api.SQLITE_BUSY_TIMEOUT_SEC)
-            except Exception:
-                continue
-        try:
-            cur = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='Name2Id'")
-            if cur.fetchone():
-                for r in con.execute("SELECT user_name FROM Name2Id"):
-                    uname = str(r[0] or "")
-                    if uname:
-                        md5_to_user.setdefault(hashlib.md5(uname.encode("utf-8")).hexdigest(), uname)
+            with wx_store.open_ro_db(shard, timeout=wechat_export_api.SQLITE_BUSY_TIMEOUT_SEC) as con:
+                cur = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='Name2Id'")
+                if cur.fetchone():
+                    for r in con.execute("SELECT user_name FROM Name2Id"):
+                        uname = str(r[0] or "")
+                        if uname:
+                            md5_to_user.setdefault(hashlib.md5(uname.encode("utf-8")).hexdigest(), uname)
 
-            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-                tname = str(r[0] or "")
-                if not tname.startswith(_MSG_TABLE_RE_PREFIX):
-                    continue
-                md5_part = tname[len(_MSG_TABLE_RE_PREFIX):].lower()
-                chat_id = md5_to_user.get(md5_part)
-                if chat_id:
-                    seen.add(chat_id)
+                for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                    tname = str(r[0] or "")
+                    if not tname.startswith(_MSG_TABLE_RE_PREFIX):
+                        continue
+                    md5_part = tname[len(_MSG_TABLE_RE_PREFIX):].lower()
+                    chat_id = md5_to_user.get(md5_part)
+                    if chat_id:
+                        seen.add(chat_id)
         except sqlite3.Error:
             continue
-        finally:
-            if con is not None:
-                con.close()
     return sorted(seen)
 
 
