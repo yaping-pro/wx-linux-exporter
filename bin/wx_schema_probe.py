@@ -43,10 +43,14 @@ def _inspect_db(path: Path, *, max_tables: int = 80) -> dict[str, Any]:
             names = [str(r[0]) for r in cur.fetchall() if r[0]]
             for name in names:
                 safe_name = name.replace('"', '""')
-                cols = [
-                    {"name": str(c[1]), "type": str(c[2] or "")}
-                    for c in con.execute(f'PRAGMA table_info("{safe_name}")').fetchall()
-                ]
+                try:
+                    cols = [
+                        {"name": str(c[1]), "type": str(c[2] or "")}
+                        for c in con.execute(f'PRAGMA table_info("{safe_name}")').fetchall()
+                    ]
+                except sqlite3.Error as exc:
+                    tables[name] = {"error": str(exc)}
+                    continue
                 try:
                     cnt_row = con.execute(f'SELECT count(*) FROM "{safe_name}"').fetchone()
                     row_count = int(cnt_row[0]) if cnt_row else 0

@@ -63,7 +63,12 @@ def _table_columns(con: sqlite3.Connection, table: str) -> list[str]:
     return [str(r[1]) for r in con.execute(f'PRAGMA table_info("{safe}")').fetchall()]
 
 
-def _pick_table(con: sqlite3.Connection, candidates: tuple[str, ...]) -> str | None:
+def _pick_table(
+    con: sqlite3.Connection,
+    candidates: tuple[str, ...],
+    *,
+    prefixes: tuple[str, ...] = (),
+) -> str | None:
     rows = con.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
     ).fetchall()
@@ -74,6 +79,11 @@ def _pick_table(con: sqlite3.Connection, candidates: tuple[str, ...]) -> str | N
             return existing[cand]
         if cand.lower() in lower_map:
             return lower_map[cand.lower()]
+    if prefixes:
+        lower_prefixes = tuple(p.lower() for p in prefixes)
+        for name in sorted(existing):
+            if name.lower().startswith(lower_prefixes):
+                return name
     return None
 
 
@@ -145,7 +155,7 @@ def query_favorites(
             c_type = _pick_col(cols, ("type", "fav_type"))
             c_time = _pick_col(cols, ("update_time", "updateTime", "create_time", "time"))
             c_xml = _pick_col(cols, ("xml", "content", "fav_xml", "data"))
-            c_src = _pick_col(cols, ("from_user", "fromUser", "source_id", "real_chat_name"))
+            c_src = _pick_col(cols, ("fromusr", "from_user", "fromUser", "realchatname", "source_id", "real_chat_name"))
 
             select_cols = [c for c in (c_id, c_type, c_time, c_xml, c_src) if c]
             if not select_cols:
@@ -204,7 +214,7 @@ def query_group_announcements(
     limit = max(1, min(100, int(limit)))
     q_lower = query.strip().lower()
     cid_filter = chat_id.strip()
-    table_candidates = ("chat_room", "chatroom", "chat_room_info", "chatroom_info")
+    table_candidates = ("chat_room_info_detail", "chat_room_info", "chatroom_info", "chat_room", "chatroom")
 
     try:
         with wx_store.open_ro_db(contact_db, timeout=3.0) as con:
@@ -212,10 +222,10 @@ def query_group_announcements(
             if not table:
                 return {"available": False, "reason": "chatroom_table_not_found", "items": [], "count": 0}
             cols = _table_columns(con, table)
-            c_room = _pick_col(cols, ("username", "chat_room_id", "room_id", "chatroom_name", "name"))
-            c_notice = _pick_col(cols, ("announcement", "notice", "chat_room_notice", "announcement_content"))
-            c_editor = _pick_col(cols, ("announcement_editor", "notice_editor", "owner"))
-            c_time = _pick_col(cols, ("announcement_time", "announcement_publish_time", "notice_time", "update_time"))
+            c_room = _pick_col(cols, ("username_", "username", "chat_room_id", "room_id_", "room_id", "chatroom_name", "name"))
+            c_notice = _pick_col(cols, ("announcement_", "announcement", "notice", "chat_room_notice", "announcement_content"))
+            c_editor = _pick_col(cols, ("announcement_editor_", "announcement_editor", "notice_editor", "owner"))
+            c_time = _pick_col(cols, ("announcement_publish_time_", "announcement_time", "announcement_publish_time", "notice_time", "update_time"))
 
             if not c_room or not c_notice:
                 return {
@@ -279,15 +289,15 @@ def query_sns_notifications(
 
     limit = max(1, min(100, int(limit)))
     q_lower = query.strip().lower()
-    table_candidates = ("SnsMessage", "SnsComment", "sns_message", "sns_comment", "SnsNotify")
+    table_candidates = ("SnsMessage", "SnsMessage_tmp3", "SnsComment", "sns_message", "sns_comment", "SnsNotify")
 
     try:
         with wx_store.open_ro_db(sns_db, timeout=3.0) as con:
-            table = _pick_table(con, table_candidates)
+            table = _pick_table(con, table_candidates, prefixes=("SnsMessage", "sns_message"))
             if not table:
                 return {"available": False, "reason": "sns_notification_table_not_found", "items": [], "count": 0}
             cols = _table_columns(con, table)
-            c_tid = _pick_col(cols, ("tid", "sns_id", "feed_id", "id"))
+            c_tid = _pick_col(cols, ("feed_id", "tid", "sns_id", "local_id", "id"))
             c_type = _pick_col(cols, ("type", "msg_type", "action_type"))
             c_from = _pick_col(cols, ("from_username", "from_user", "user_name", "talker"))
             c_to = _pick_col(cols, ("to_username", "to_user"))

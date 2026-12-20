@@ -63,17 +63,32 @@ def test_query_favorites_and_missing(tmp_path: Path) -> None:
     assert res["items"][0]["from_user"] == "wxid_alice"
 
 
-def test_query_group_announcements(tmp_path: Path) -> None:
+def test_query_group_announcements_real_4x_schema(tmp_path: Path) -> None:
     _init_db(
         tmp_path / "contact" / "contact.db",
-        ["CREATE TABLE chat_room (username TEXT, announcement TEXT, announcement_editor TEXT, announcement_time INTEGER)"],
         [
-            ("INSERT INTO chat_room VALUES (?, ?, ?, ?)", ("g1@chatroom", "每周五例会 15:00", "wxid_boss", 1700000300)),
-            ("INSERT INTO chat_room VALUES (?, ?, ?, ?)", ("g2@chatroom", "", "", 0)),
+            "CREATE TABLE chat_room (id INTEGER, username TEXT, owner TEXT, ext_buffer BLOB)",
+            (
+                "CREATE TABLE chat_room_info_detail ("
+                "room_id_ INTEGER, username_ TEXT, announcement_ TEXT, "
+                "announcement_editor_ TEXT, announcement_publish_time_ INTEGER)"
+            ),
+        ],
+        [
+            ("INSERT INTO chat_room VALUES (?, ?, ?, ?)", (1, "g1@chatroom", "wxid_boss", b"")),
+            (
+                "INSERT INTO chat_room_info_detail VALUES (?, ?, ?, ?, ?)",
+                (1, "g1@chatroom", "每周五例会 15:00", "wxid_boss", 1700000300),
+            ),
+            (
+                "INSERT INTO chat_room_info_detail VALUES (?, ?, ?, ?, ?)",
+                (2, "g2@chatroom", "", "", 0),
+            ),
         ],
     )
     res = wx_extras.query_group_announcements(tmp_path, query="例会")
     assert res["available"] is True
+    assert res["table"] == "chat_room_info_detail"
     assert res["count"] == 1
     assert res["items"][0]["chat_id"] == "g1@chatroom"
     assert res["items"][0]["editor"] == "wxid_boss"
@@ -85,14 +100,20 @@ def test_query_group_announcements(tmp_path: Path) -> None:
 def test_query_sns_notifications(tmp_path: Path) -> None:
     _init_db(
         tmp_path / "sns" / "sns.db",
-        ["CREATE TABLE SnsMessage (tid TEXT, type INTEGER, from_username TEXT, to_username TEXT, create_time INTEGER, content TEXT)"],
         [
-            ("INSERT INTO SnsMessage VALUES (?, ?, ?, ?, ?, ?)", ("999", 2, "wxid_bob", "wxid_me", 1700000400, "赞！")),
-            ("INSERT INTO SnsMessage VALUES (?, ?, ?, ?, ?, ?)", ("888", 1, "wxid_carol", "wxid_me", 1700000200, "")),
+            "CREATE TABLE SnsMessage_tmp3 ("
+            "local_id INTEGER, feed_id TEXT, type INTEGER, from_username TEXT, "
+            "to_username TEXT, create_time INTEGER, content TEXT)"
+        ],
+        [
+            ("INSERT INTO SnsMessage_tmp3 VALUES (?, ?, ?, ?, ?, ?, ?)", (1, "999", 2, "wxid_bob", "wxid_me", 1700000400, "赞！")),
+            ("INSERT INTO SnsMessage_tmp3 VALUES (?, ?, ?, ?, ?, ?, ?)", (2, "888", 1, "wxid_carol", "wxid_me", 1700000200, "")),
         ],
     )
     res = wx_extras.query_sns_notifications(tmp_path, query="赞")
     assert res["available"] is True
+    assert res["table"] == "SnsMessage_tmp3"
     assert res["count"] == 1
+    assert res["items"][0]["tid"] == "999"
     assert res["items"][0]["from_user"] == "wxid_bob"
     assert res["items"][0]["content"] == "赞！"
