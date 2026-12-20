@@ -206,11 +206,26 @@ curl -s http://127.0.0.1:8765/health
 
 ---
 
-### 🤖 接入个人 AI 助理 (Muse 早报 / Webhook)
+### 🤖 接入个人 AI 助理 (Muse 早报 / Webhook / MCP)
 
-通过仓库自带的客户端脚本，可轻松将解密流接入下游消费系统：
+通过仓库自带的客户端脚本与 stdio MCP 服务，可轻松将解密流接入下游消费系统：
 - **Muse 早报模式**：`python3 clients/fetch_export.py`（基于游标单调推进，提取最新未读聊天生成早报）。
 - **Webhook 模式**：`python3 clients/assistant_webhook.py`（将增量快照推送到飞书、Dify 或自定义 Webhook 端点）。
+- **只读 stdio MCP 服务**（纯标准库，`bin/wechat_mcp.py`）：内置 7 个只读工具——`get_status`、`list_conversations`、`read_messages`、`search_messages`（有界跨会话搜索）、`list_contacts`、`search_sns`、`get_storage_summary`，默认支持 `allow_chats` 白名单与噪音群过滤。
+
+### 🔎 扩展只读 API 与诊断工具（均需 Bearer 鉴权）
+
+除 `/health`（无鉴权轻量探活）和 `/api/wechat/export` 外，现已提供以下只读增量端点与同名 CLI 工具：
+
+| 端点 | 对应模块 / CLI | 说明 |
+| :--- | :--- | :--- |
+| `GET /api/wechat/status` | `bin/wx_doctor.py --json` | 快照可读性、新鲜度、`PRAGMA quick_check(1)`、WAL/HMAC 状态与媒体账本摘要（绝不回显密钥） |
+| `GET /api/wechat/storage` | `bin/wx_storage_audit.py --json` | 只读占盘审计（硬链接 `(st_dev, st_ino)` 去重，绝不删除文件） |
+| `GET /api/wechat/favorites` | `bin/wx_extras.py favorites` | 收藏检索（Linux 4.x 实测 `favorite.db` → `fav_db_item`） |
+| `GET /api/wechat/announcements` | `bin/wx_extras.py announcements` | 群公告检索（Linux 4.x 实测 `contact.db` → `chat_room_info_detail`） |
+| `GET /api/wechat/sns/notifications` | `bin/wx_extras.py sns-notifications` | 朋友圈互动通知（Linux 4.x 实测 `sns.db` → `SnsMessage_tmp3`，自适应 `SnsMessage*`） |
+
+另外提供 `bin/wx_schema_probe.py --json`（纯元数据只读探针，零行数据泄露）用于新版本微信 4.x 的表结构核对；`bin/wechat_publish.py` 已支持流式 WAL 帧补丁（`merge_into_file`）及 `--hmac {off,warn,strict}` 逐页 SQLCipher 4 HMAC-SHA512 校验（默认 `warn` 非阻断观测）。
 
 详见 [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)。
 
@@ -254,6 +269,12 @@ curl -s http://127.0.0.1:8765/health
 ---
 
 ## English
+
+### ✨ Recent Read-Only Capabilities
+- **Streaming WAL & SQLCipher 4 HMAC verification**: `bin/wechat_wal.py` (`merge_into_file`) and `bin/wechat_publish.py` (`--hmac {off,warn,strict}`, default `warn`).
+- **Diagnostics & storage audit (read-only)**: `bin/wx_doctor.py` and `bin/wx_storage_audit.py` (hardlink-deduplicated, never deletes files), exposed via Bearer-authenticated `GET /api/wechat/status` and `GET /api/wechat/storage`.
+- **WeChat 4.x extras (schema-adaptive, probe-verified on Linux 4.x)**: favorites (`fav_db_item`), group announcements (`chat_room_info_detail`), and Moments notifications (`SnsMessage_tmp3`) via `bin/wx_extras.py`, `bin/wx_schema_probe.py` (metadata-only), and Bearer-authenticated `/api/wechat/{favorites,announcements,sns/notifications}`.
+- **Read-only stdio MCP server**: `bin/wechat_mcp.py` now exposes 7 bounded tools (`get_status`, `list_conversations`, `read_messages`, `search_messages`, `list_contacts`, `search_sns`, `get_storage_summary`).
 
 ### 🤝 Sibling Projects
 - **[`yaping-pro/wx-tablet-mode`](https://github.com/yaping-pro/wx-tablet-mode)** (GPL-3.0) — WeChat Android Tablet-mode login & disguise hook.
