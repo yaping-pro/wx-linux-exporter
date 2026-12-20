@@ -33,6 +33,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import wx_contract  # noqa: E402
 import wx_doctor  # noqa: E402
+import wx_extras  # noqa: E402
 import wx_storage_audit  # noqa: E402
 import wx_store  # noqa: E402
 import wechat_appmsg  # noqa: E402
@@ -1234,6 +1235,15 @@ class WeChatExportHandler(BaseHTTPRequestHandler):
         if path == "/api/wechat/storage":
             self._handle_storage(query)
             return
+        if path == "/api/wechat/favorites":
+            self._handle_favorites(query)
+            return
+        if path == "/api/wechat/announcements":
+            self._handle_announcements(query)
+            return
+        if path == "/api/wechat/sns/notifications":
+            self._handle_sns_notifications(query)
+            return
         if path == "/api/health/briefing":
             self._handle_health_briefing()
             return
@@ -1304,6 +1314,55 @@ class WeChatExportHandler(BaseHTTPRequestHandler):
             self.send_json(200, summary)
         except Exception as e:
             self.send_json(500, {"error": f"Failed to audit storage: {e}"})
+
+    def _parse_bounded_limit(self, query: dict[str, list[str]], default: int = 30, maximum: int = 100) -> int:
+        raw = query.get("limit", [str(default)])[0]
+        try:
+            return max(1, min(maximum, int(raw)))
+        except (TypeError, ValueError):
+            return default
+
+    def _handle_favorites(self, query: dict[str, list[str]]) -> None:
+        """Serve read-only WeChat favorites (Bearer auth required)."""
+        if not self._require_auth():
+            return
+        q = (query.get("query", [""])[0] or "").strip()
+        limit = self._parse_bounded_limit(query)
+        try:
+            self.send_json(200, wx_extras.query_favorites(self._vault_dir(), query=q, limit=limit))
+        except Exception as e:
+            self.send_json(500, {"error": f"Failed to query favorites: {e}"})
+
+    def _handle_announcements(self, query: dict[str, list[str]]) -> None:
+        """Serve read-only group announcements (Bearer auth required)."""
+        if not self._require_auth():
+            return
+        chat_id = (query.get("chat_id", [""])[0] or "").strip()
+        q = (query.get("query", [""])[0] or "").strip()
+        limit = self._parse_bounded_limit(query)
+        try:
+            self.send_json(
+                200,
+                wx_extras.query_group_announcements(
+                    self._vault_dir(), chat_id=chat_id, query=q, limit=limit
+                ),
+            )
+        except Exception as e:
+            self.send_json(500, {"error": f"Failed to query announcements: {e}"})
+
+    def _handle_sns_notifications(self, query: dict[str, list[str]]) -> None:
+        """Serve read-only Moments interaction notifications (Bearer auth required)."""
+        if not self._require_auth():
+            return
+        q = (query.get("query", [""])[0] or "").strip()
+        limit = self._parse_bounded_limit(query)
+        try:
+            self.send_json(
+                200,
+                wx_extras.query_sns_notifications(self._vault_dir(), query=q, limit=limit),
+            )
+        except Exception as e:
+            self.send_json(500, {"error": f"Failed to query sns notifications: {e}"})
 
     def _handle_health_briefing(self) -> None:
         """Serve host health briefing snapshot (Bearer auth required)."""

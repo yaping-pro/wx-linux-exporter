@@ -70,6 +70,14 @@ def test_status_and_storage_endpoints_require_auth_and_return_data(tmp_path: Pat
         assert data_st["ok"] is True
         assert data_st["unique_bytes"] > 0
         assert "database" in data_st["by_category"]
+
+        for ep in ("/api/wechat/favorites", "/api/wechat/announcements", "/api/wechat/sns/notifications"):
+            code_noauth, _ = _get(f"{base}{ep}")
+            assert code_noauth == 401
+            code_ok, data_ok = _get(f"{base}{ep}?limit=5", token=token)
+            assert code_ok == 200
+            assert "available" in data_ok
+            assert "items" in data_ok
     finally:
         server.shutdown()
         server.server_close()
