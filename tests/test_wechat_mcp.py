@@ -133,7 +133,18 @@ class TestWeChatMCPE2E(unittest.TestCase):
 
         # tools/list
         tool_names = {t["name"] for t in by_id[2]["result"]["tools"]}
-        self.assertEqual(tool_names, {"list_conversations", "read_messages", "search_sns"})
+        self.assertEqual(
+            tool_names,
+            {
+                "list_conversations",
+                "read_messages",
+                "search_sns",
+                "get_status",
+                "list_contacts",
+                "search_messages",
+                "get_storage_summary",
+            },
+        )
 
         # list_conversations
         conv_data = json.loads(by_id[3]["result"]["content"][0]["text"])
@@ -332,6 +343,65 @@ class TestWeChatMCPE2E(unittest.TestCase):
             extra_args=["--allow-chat", noisy_gid],
         )
         self.assertFalse(resps_allow[0]["result"]["isError"])
+
+    def test_04_extended_readonly_tools(self):
+        resps = self._run_mcp_session([
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+            }),
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "get_status", "arguments": {"quick_check": True}},
+            }),
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "list_contacts", "arguments": {"limit": 10}},
+            }),
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_messages",
+                    "arguments": {"query": "hello", "start": "2020-01-01T00:00:00+08:00", "limit": 5},
+                },
+            }),
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "get_storage_summary", "arguments": {"top": 5}},
+            }),
+        ])
+        by_id = {r["id"]: r for r in resps}
+
+        tool_names = {t["name"] for t in by_id[1]["result"]["tools"]}
+        self.assertTrue(
+            {"get_status", "list_contacts", "search_messages", "get_storage_summary"}.issubset(tool_names)
+        )
+
+        status_data = json.loads(by_id[2]["result"]["content"][0]["text"])
+        self.assertTrue(status_data["ok"])
+        self.assertGreaterEqual(status_data["database_count"], 1)
+
+        contacts_data = json.loads(by_id[3]["result"]["content"][0]["text"])
+        self.assertIn("contacts", contacts_data)
+        self.assertGreaterEqual(contacts_data["total"], 1)
+
+        search_data = json.loads(by_id[4]["result"]["content"][0]["text"])
+        self.assertEqual(search_data["query"], "hello")
+        self.assertIn("scanned_chats", search_data)
+        self.assertIn("truncated", search_data)
+
+        storage_data = json.loads(by_id[5]["result"]["content"][0]["text"])
+        self.assertTrue(storage_data["ok"])
+        self.assertGreater(storage_data["unique_bytes"], 0)
 
 
 if __name__ == "__main__":

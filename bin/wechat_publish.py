@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -25,12 +27,12 @@ import subprocess
 import sys
 from typing import Any
 
-# Add scripts directory to sys.path
-SKILL_ROOT = Path(__file__).resolve().parents[1]
-if str(SKILL_ROOT / "scripts") not in sys.path:
-    sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+# Ensure sibling modules in bin/ are importable regardless of cwd or import style.
+_BIN_DIR = Path(__file__).resolve().parent
+if str(_BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_BIN_DIR))
 
-from wechat_wal import WalFormatError, merge_into  # noqa: E402
+from wechat_wal import WalFormatError, merge_into_file  # noqa: E402
 
 PAGE_SIZE = 4096
 RESERVE = 80
@@ -84,6 +86,37 @@ def extract_key_bytes(keys: dict[str, Any], rel_path: Path) -> bytes | None:
     return None
 
 
+def derive_sqlcipher4_mac_key(enc_key: bytes, db_salt: bytes) -> bytes:
+    """Derive SQLCipher 4 HMAC-SHA512 key from the 32-byte encryption key and page-1 salt."""
+    if len(enc_key) != 32 or len(db_salt) != 16:
+        raise ValueError("Invalid key or salt length for SQLCipher 4 MAC key derivation")
+    mac_salt = bytes(b ^ 0x3A for b in db_salt)
+    return hashlib.pbkdf2_hmac("sha512", enc_key, mac_salt, 2, dklen=32)
+
+
+def verify_sqlcipher4_page_hmac(
+    raw_page: bytes,
+    pgno: int,
+    mac_key: bytes,
+    page_size: int = PAGE_SIZE,
+    reserve: int = RESERVE,
+    iv_size: int = IV_SIZE,
+) -> bool:
+    """Verify SQLCipher 4 per-page HMAC-SHA512 over ciphertext + IV + LE uint32 pgno."""
+    if len(raw_page) != page_size or len(mac_key) != 32:
+        return False
+    enc_start = 16 if pgno == 1 else 0
+    hmac_start = page_size - reserve + iv_size
+    hmac_end = hmac_start + 64
+    if hmac_end > page_size:
+        return False
+    mac = hmac.new(mac_key, digestmod=hashlib.sha512)
+    mac.update(raw_page[enc_start:hmac_start])
+    mac.update(struct.pack("<I", pgno))
+    expected = raw_page[hmac_start:hmac_end]
+    return hmac.compare_digest(mac.digest(), expected)
+
+
 def decrypt_wechat_page(raw_page: bytes, pgno: int, key: bytes) -> bytes:
     """Decrypt a single SQLCipher page."""
     if not HAVE_CRYPTO:
@@ -104,14 +137,35 @@ def decrypt_wechat_page(raw_page: bytes, pgno: int, key: bytes) -> bytes:
     return bytes(out_page)
 
 
-def merge_wal_into(version_dir: Path, db_dir: Path, keys: dict[str, Any]) -> dict[str, Any]:
-    """Merge WAL changes for all decrypted databases in version_dir."""
-    summary: dict[str, Any] = {"merged": 0, "frames": 0, "details": {}}
+def merge_wal_into(
+    version_dir: Path,
+    db_dir: Path,
+    keys: dict[str, Any],
+    hmac_mode: str = "warn",
+) -> dict[str, Any]:
+    """Stream-merge WAL changes for all decrypted databases in version_dir.
+
+    hmac_mode:
+      - 'off': skip per-page HMAC-SHA512 checks.
+      - 'warn': count HMAC mismatches without aborting the merge (default).
+      - 'strict': abort merging that DB if any WAL frame fails HMAC verification.
+    """
+    summary: dict[str, Any] = {
+        "merged": 0,
+        "frames": 0,
+        "hmac_mode": hmac_mode,
+        "hmac_checked": 0,
+        "hmac_failed": 0,
+        "hmac_skipped": 0,
+        "fatal_errors": [],
+        "details": {},
+    }
     for dec_db in sorted(version_dir.rglob("*.db")):
         if dec_db.name.endswith("-wal") or dec_db.name.endswith("-shm"):
             continue
 
         rel_path = dec_db.relative_to(version_dir)
+        src_db = db_dir / rel_path
         src_wal = db_dir / rel_path.parent / f"{dec_db.name}-wal"
         if not src_wal.exists() or src_wal.stat().st_size == 0:
             continue
@@ -120,18 +174,71 @@ def merge_wal_into(version_dir: Path, db_dir: Path, keys: dict[str, Any]) -> dic
         if not key:
             continue
 
+        mac_key: bytes | None = None
+        if hmac_mode != "off":
+            if src_db.exists():
+                try:
+                    with src_db.open("rb") as fh:
+                        db_salt = fh.read(16)
+                    if len(db_salt) == 16:
+                        mac_key = derive_sqlcipher4_mac_key(key, db_salt)
+                except OSError:
+                    mac_key = None
+            if mac_key is None:
+                if hmac_mode == "strict":
+                    msg = f"Cannot derive SQLCipher 4 MAC key (missing/unreadable source DB): {rel_path}"
+                    summary["fatal_errors"].append(msg)
+                    summary["details"][str(rel_path)] = {"error": msg}
+                    continue
+                summary["hmac_skipped"] += 1
+
+        db_hmac_checked = 0
+        db_hmac_failed = 0
+
+        def _decrypt_frame(
+            raw: bytes,
+            pgno: int,
+            k: bytes = key,
+            mk: bytes | None = mac_key,
+        ) -> bytes:
+            nonlocal db_hmac_checked, db_hmac_failed
+            if mk is not None:
+                db_hmac_checked += 1
+                if not verify_sqlcipher4_page_hmac(raw, pgno, mk):
+                    db_hmac_failed += 1
+                    if hmac_mode == "strict":
+                        raise WalFormatError(f"SQLCipher 4 HMAC mismatch on page {pgno}")
+            return decrypt_wechat_page(raw, pgno, k)
+
         try:
-            db_bytes = dec_db.read_bytes()
             wal_bytes = src_wal.read_bytes()
-            decrypt_fn = lambda raw, pgno, k=key: decrypt_wechat_page(raw, pgno, k)
-            merged_bytes, info = merge_into(db_bytes, wal_bytes, decrypt_fn)
+            info = merge_into_file(dec_db, wal_bytes, _decrypt_frame)
+            summary["hmac_checked"] += db_hmac_checked
+            summary["hmac_failed"] += db_hmac_failed
             if info["frames"] > 0:
-                dec_db.write_bytes(merged_bytes)
                 summary["merged"] += 1
                 summary["frames"] += info["frames"]
+                if db_hmac_checked > 0:
+                    info["hmac_checked"] = db_hmac_checked
+                    info["hmac_failed"] = db_hmac_failed
                 summary["details"][str(rel_path)] = info
-        except (WalFormatError, Exception) as e:
-            # WAL merge failure is non-fatal: baseline decrypted database remains intact
+        except WalFormatError as e:
+            # Validation/checksum failure occurs before any write: baseline decrypted DB remains intact
+            summary["hmac_checked"] += db_hmac_checked
+            summary["hmac_failed"] += db_hmac_failed
+            summary["details"][str(rel_path)] = {"error": str(e)}
+            if hmac_mode == "strict" and db_hmac_failed > 0:
+                summary["fatal_errors"].append(f"{rel_path}: {e}")
+        except OSError as e:
+            # Write-phase I/O failure may leave staging DB half-written: abort publish
+            summary["hmac_checked"] += db_hmac_checked
+            summary["hmac_failed"] += db_hmac_failed
+            msg = f"WAL write I/O error on {rel_path}: {e}"
+            summary["fatal_errors"].append(msg)
+            summary["details"][str(rel_path)] = {"error": msg}
+        except Exception as e:
+            summary["hmac_checked"] += db_hmac_checked
+            summary["hmac_failed"] += db_hmac_failed
             summary["details"][str(rel_path)] = {"error": str(e)}
 
     return summary
@@ -186,6 +293,12 @@ def main() -> int:
         help="Path to wcdb_key_tool.py",
     )
     parser.add_argument("--keep-versions", type=int, default=3, help="Number of versions to retain")
+    parser.add_argument(
+        "--hmac",
+        choices=["off", "warn", "strict"],
+        default="warn",
+        help="SQLCipher 4 per-page HMAC-SHA512 check on WAL frames (default: warn)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Perform decrypt and WAL merge without switching current")
     args = parser.parse_args()
 
@@ -274,7 +387,17 @@ def main() -> int:
             except Exception as e:
                 print(f"[WARN] Failed to load keys for WAL merge: {e}", file=sys.stderr)
 
-        wal_summary = merge_wal_into(target, db_dir, keys_data)
+        wal_summary = merge_wal_into(target, db_dir, keys_data, hmac_mode=args.hmac)
+        if wal_summary.get("hmac_failed", 0) > 0:
+            print(
+                f"[WARN] SQLCipher 4 HMAC mismatch on {wal_summary['hmac_failed']}/{wal_summary['hmac_checked']} WAL frame(s).",
+                file=sys.stderr,
+            )
+        if wal_summary.get("fatal_errors"):
+            for err in wal_summary["fatal_errors"]:
+                print(f"[ERROR] {err}", file=sys.stderr)
+            shutil.rmtree(target, ignore_errors=True)
+            return 1
         print(f"[INFO] WAL merge complete: {wal_summary['merged']} DBs updated, {wal_summary['frames']} frames merged.")
 
         # 6. Dry run handling

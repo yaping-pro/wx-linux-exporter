@@ -24,6 +24,8 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import search_sns  # noqa: E402
 import wechat_export_api  # noqa: E402
+import wx_doctor  # noqa: E402
+import wx_storage_audit  # noqa: E402
 import wx_store  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -280,6 +282,66 @@ class WeChatMCPServer:
                     },
                 },
             },
+            {
+                "name": "get_status",
+                "description": (
+                    "Run a read-only health and freshness check on the decrypted vault snapshot. "
+                    "Call this first to verify database availability, staleness, and WAL/HMAC status."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "quick_check": {"type": "boolean", "default": False, "description": "Run PRAGMA quick_check(1) per DB."},
+                        "stale_after_sec": {"type": "integer", "minimum": 60, "default": 3600},
+                    },
+                },
+            },
+            {
+                "name": "list_contacts",
+                "description": "List or search contacts from contact.db with pagination.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Filter by display name, remark, or username."},
+                        "kind": {"type": "string", "enum": ["all", "private", "group"], "default": "all"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+                        "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    },
+                },
+            },
+            {
+                "name": "search_messages",
+                "description": (
+                    "Bounded cross-conversation keyword search across allowed non-noisy chats. "
+                    "Defaults to the last 30 days and caps scanned chats to stay responsive."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": {"type": "string", "description": "Keyword to match in message text/note (case-insensitive)."},
+                        "start": {"type": "string", "description": "Start time (RFC3339 or epoch). Defaults to 30 days ago."},
+                        "end": {"type": "string", "description": "End time (RFC3339 or epoch)."},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+                        "max_chats": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+                        "max_msgs_per_chat": {"type": "integer", "minimum": 50, "maximum": 2000, "default": 500},
+                        "max_chars_per_msg": {"type": "integer", "minimum": 100, "maximum": 5000, "default": 500},
+                    },
+                },
+            },
+            {
+                "name": "get_storage_summary",
+                "description": (
+                    "Read-only disk usage audit for the vault (deduplicates hardlinks). "
+                    "Never modifies or deletes any file."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "top": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+                    },
+                },
+            },
         ]
 
     def tool_list_conversations(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -431,6 +493,128 @@ class WeChatMCPServer:
             p["display_name"] = info.get("display_name") or uname
         return {"posts": posts, "count": len(posts)}
 
+    def tool_get_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        quick_check = bool(args.get("quick_check", False))
+        stale_after_sec = max(60, int(args.get("stale_after_sec") or 3600))
+        return wx_doctor.run_doctor(
+            self.vault_dir,
+            quick_check=quick_check,
+            stale_after_sec=stale_after_sec,
+        )
+
+    def tool_list_contacts(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args.get("query") or "").strip().lower()
+        kind_filter = str(args.get("kind") or "all").strip().lower()
+        limit = max(1, min(100, int(args.get("limit") or 50)))
+        offset = max(0, int(args.get("offset") or 0))
+
+        contacts = wechat_export_api.get_cached_contacts(self.vault_dir)
+        items: list[dict[str, Any]] = []
+        for uname, info in contacts.items():
+            if not self._is_chat_allowed(uname):
+                continue
+            kind = "group" if uname.endswith("@chatroom") else "private"
+            if kind_filter in ("private", "group") and kind != kind_filter:
+                continue
+            display_name = str((info or {}).get("display_name") or uname)
+            remark = str((info or {}).get("remark") or "")
+            if query and query not in uname.lower() and query not in display_name.lower() and query not in remark.lower():
+                continue
+            entry: dict[str, Any] = {"username": uname, "display_name": display_name, "kind": kind}
+            if remark:
+                entry["remark"] = remark
+            items.append(entry)
+
+        items.sort(key=lambda x: (x["display_name"].lower(), x["username"]))
+        page = items[offset : offset + limit]
+        next_offset = offset + limit if (offset + limit) < len(items) else None
+        return {"contacts": page, "total": len(items), "next_offset": next_offset}
+
+    def tool_search_messages(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args.get("query") or "").strip()
+        if not query:
+            raise ValueError("query is required")
+        q_lower = query.lower()
+        limit = max(1, min(100, int(args.get("limit") or 30)))
+        max_chats = max(1, min(100, int(args.get("max_chats") or 30)))
+        max_msgs_per_chat = max(50, min(2000, int(args.get("max_msgs_per_chat") or 500)))
+        max_chars = max(100, min(5000, int(args.get("max_chars_per_msg") or 500)))
+
+        now_epoch = time.time()
+        default_since = now_epoch - 30 * 86400
+        since_epoch = wechat_export_api.parse_time_param(args.get("start"), default_since)
+        to_epoch = wechat_export_api.parse_time_param(args.get("end"), now_epoch)
+
+        chat_ids = _discover_chat_ids(self.vault_dir)
+        eligible: list[str] = []
+        filtered_noisy_count = 0
+        for cid in chat_ids:
+            if not self._is_chat_allowed(cid):
+                continue
+            noisy, _reason = self._is_noisy_filtered(cid)
+            if noisy:
+                filtered_noisy_count += 1
+                continue
+            eligible.append(cid)
+
+        truncated = len(eligible) > max_chats
+        scan_list = eligible[:max_chats]
+        hits: list[dict[str, Any]] = []
+        scanned_chats = 0
+
+        for cid in scan_list:
+            scanned_chats += 1
+            payload = wechat_export_api.export_wechat_data(
+                vault_dir=self.vault_dir,
+                since_epoch=since_epoch,
+                to_epoch=to_epoch,
+                allowlist=[cid],
+                limit=max_msgs_per_chat,
+            )
+            if payload.get("next_cursor"):
+                truncated = True
+            chats = payload.get("chats") or []
+            if not chats:
+                continue
+            chat_entry = chats[0]
+            chat_name = chat_entry.get("name", cid)
+            for m in chat_entry.get("messages") or []:
+                haystack = f"{m.get('text', '')}\n{m.get('note', '')}".lower()
+                if q_lower not in haystack:
+                    continue
+                txt = str(m.get("text") or "")
+                item = {
+                    "chat_id": cid,
+                    "chat_name": chat_name,
+                    "ts": m.get("ts"),
+                    "sender": m.get("sender"),
+                    "kind": m.get("kind"),
+                    "text": (txt[:max_chars] + "…") if len(txt) > max_chars else txt,
+                    "text_truncated": len(txt) > max_chars,
+                }
+                hits.append(item)
+                if len(hits) >= limit:
+                    truncated = True
+                    break
+            if len(hits) >= limit:
+                break
+
+        return {
+            "query": query,
+            "matches": hits,
+            "count": len(hits),
+            "scanned_chats": scanned_chats,
+            "eligible_chats": len(eligible),
+            "filtered_noisy_count": filtered_noisy_count,
+            "truncated": truncated,
+            "since_epoch": int(since_epoch),
+            "to_epoch": int(to_epoch),
+        }
+
+    def tool_get_storage_summary(self, args: dict[str, Any]) -> dict[str, Any]:
+        top_n = max(1, min(50, int(args.get("top") or 10)))
+        return wx_storage_audit.audit_storage(self.vault_dir, top_n=top_n)
+
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "list_conversations":
             return self.tool_list_conversations(arguments)
@@ -438,6 +622,14 @@ class WeChatMCPServer:
             return self.tool_read_messages(arguments)
         if name == "search_sns":
             return self.tool_search_sns(arguments)
+        if name == "get_status":
+            return self.tool_get_status(arguments)
+        if name == "list_contacts":
+            return self.tool_list_contacts(arguments)
+        if name == "search_messages":
+            return self.tool_search_messages(arguments)
+        if name == "get_storage_summary":
+            return self.tool_get_storage_summary(arguments)
         raise KeyError(f"Unknown tool: {name}")
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:

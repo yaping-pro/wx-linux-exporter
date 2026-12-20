@@ -108,6 +108,37 @@ class TestWechatAppmsg(unittest.TestCase):
         self.assertEqual(note, "转账")
         self.assertIn("[转账] ￥88.00 午饭AA", text)
 
+        structured = wechat_appmsg.parse_wcpay_structured(xml)
+        self.assertIsNotNone(structured)
+        self.assertEqual(structured["kind"], "transfer")
+        self.assertEqual(structured["amount"], 88.0)
+        self.assertEqual(structured["currency"], "CNY")
+        self.assertEqual(structured["memo"], "午饭AA")
+
+    def test_red_packet_structured_and_non_pay(self):
+        xml = (
+            "wxid_sender:\n<msg><appmsg><type>2001</type><title>微信红包</title>"
+            "<wcpayinfo><sendertitle>恭喜发财</sendertitle></wcpayinfo>"
+            "</appmsg></msg>"
+        )
+        structured = wechat_appmsg.parse_wcpay_structured(xml)
+        self.assertIsNotNone(structured)
+        self.assertEqual(structured["kind"], "red_packet")
+        self.assertIsNone(structured["amount"])
+        self.assertEqual(structured["memo"], "恭喜发财")
+        self.assertIsNone(wechat_appmsg.parse_wcpay_structured("plain text"))
+
+        hk_xml = (
+            "<msg><appmsg><type>2000</type><title>转账</title>"
+            "<wcpayinfo><feedesc>HK$1,234.50</feedesc><paysubtype>1</paysubtype>"
+            "<transferid>tx_42</transferid></wcpayinfo></appmsg></msg>"
+        )
+        hk = wechat_appmsg.parse_wcpay_structured(hk_xml)
+        self.assertEqual(hk["currency"], "HKD")
+        self.assertEqual(hk["amount"], 1234.5)
+        self.assertEqual(hk["paysubtype"], "1")
+        self.assertEqual(hk["transfer_id"], "tx_42")
+
     def test_emoji_type_47(self):
         xml = 'wxid_u1:\n<msg><emoji md5="abc123" productid="p1" desc="大笑" /></msg>'
         kind, text, note = wechat_export_api.map_message_type(47, xml)

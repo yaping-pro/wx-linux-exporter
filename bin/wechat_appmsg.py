@@ -230,6 +230,63 @@ def parse_appmsg(raw_text: str) -> tuple[str, str, str]:
     return "link", f"{prefix}" + "\n".join(summary_parts), tag
 
 
+def parse_wcpay_structured(raw_text: str) -> dict[str, Any] | None:
+    """Extract structured transfer (type=2000) or red-packet (type=2001) metadata.
+
+    Returns None when raw_text is not a WeChat Pay appmsg card.
+    """
+    _prefix, body = split_sender_prefix(raw_text)
+    root = _safe_parse_xml(body)
+    if root is None:
+        return None
+    appmsg = root.find("appmsg") if root.tag != "appmsg" else root
+    if appmsg is None:
+        return None
+    msg_type = _child_text(appmsg, "type")
+    if msg_type not in ("2000", "2001"):
+        return None
+
+    feedesc = _child_text(appmsg, "wcpayinfo/feedesc")
+    amount: float | None = None
+    currency = ""
+    if feedesc:
+        upper = feedesc.upper()
+        if "HK$" in upper or "HKD" in upper:
+            currency = "HKD"
+        elif "US$" in upper or "USD" in upper:
+            currency = "USD"
+        elif "CA$" in upper or "CAD" in upper:
+            currency = "CAD"
+        elif "AU$" in upper or "AUD" in upper:
+            currency = "AUD"
+        elif "￥" in feedesc or "¥" in feedesc or "CNY" in upper or "RMB" in upper:
+            currency = "CNY"
+        m = re.search(r"(\d+(?:\.\d{1,2})?)", feedesc.replace(",", ""))
+        if m:
+            try:
+                amount = float(m.group(1))
+            except ValueError:
+                amount = None
+
+    memo = (
+        _child_text(appmsg, "wcpayinfo/pay_memo")
+        or _child_text(appmsg, "wcpayinfo/sendertitle")
+    )
+    paysubtype = _child_text(appmsg, "wcpayinfo/paysubtype")
+    transfer_id = _child_text(appmsg, "wcpayinfo/transferid")
+    return {
+        "kind": "transfer" if msg_type == "2000" else "red_packet",
+        "msg_type": msg_type,
+        "feedesc": feedesc,
+        "amount": amount,
+        "currency": currency,
+        "memo": memo,
+        "title": _child_text(appmsg, "title"),
+        "paysubtype": paysubtype,
+        "transfer_id": transfer_id,
+    }
+
+
 def parse_emoji(raw_text: str) -> dict[str, Any]:
     """Extract metadata from WeChat local_type=47 emoji XML."""
     prefix, body = split_sender_prefix(raw_text)
