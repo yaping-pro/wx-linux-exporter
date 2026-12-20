@@ -32,6 +32,8 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import wx_contract  # noqa: E402
+import wx_doctor  # noqa: E402
+import wx_storage_audit  # noqa: E402
 import wx_store  # noqa: E402
 import wechat_appmsg  # noqa: E402
 try:
@@ -1226,6 +1228,12 @@ class WeChatExportHandler(BaseHTTPRequestHandler):
         if path in ("/health", "/api/wechat/health"):
             self._handle_health()
             return
+        if path == "/api/wechat/status":
+            self._handle_status(query)
+            return
+        if path == "/api/wechat/storage":
+            self._handle_storage(query)
+            return
         if path == "/api/health/briefing":
             self._handle_health_briefing()
             return
@@ -1260,6 +1268,42 @@ class WeChatExportHandler(BaseHTTPRequestHandler):
                 "source_status": "stale",
             })
         self.send_json(200, payload)
+
+    def _handle_status(self, query: dict[str, list[str]]) -> None:
+        """Serve detailed read-only vault diagnostics (Bearer auth required)."""
+        if not self._require_auth():
+            return
+        qc_raw = (query.get("quick_check", ["0"])[0] or "0").strip().lower()
+        quick_check = qc_raw in ("1", "true", "yes")
+        stale_raw = query.get("stale_after_sec", ["3600"])[0]
+        try:
+            stale_after_sec = max(60, min(86400 * 30, int(stale_raw)))
+        except (TypeError, ValueError):
+            stale_after_sec = 3600
+        try:
+            report = wx_doctor.run_doctor(
+                self._vault_dir(),
+                quick_check=quick_check,
+                stale_after_sec=stale_after_sec,
+            )
+            self.send_json(200, report)
+        except Exception as e:
+            self.send_json(500, {"error": f"Failed to run status check: {e}"})
+
+    def _handle_storage(self, query: dict[str, list[str]]) -> None:
+        """Serve read-only vault storage usage summary (Bearer auth required)."""
+        if not self._require_auth():
+            return
+        top_raw = query.get("top", ["10"])[0]
+        try:
+            top_n = max(1, min(50, int(top_raw)))
+        except (TypeError, ValueError):
+            top_n = 10
+        try:
+            summary = wx_storage_audit.audit_storage(self._vault_dir(), top_n=top_n)
+            self.send_json(200, summary)
+        except Exception as e:
+            self.send_json(500, {"error": f"Failed to audit storage: {e}"})
 
     def _handle_health_briefing(self) -> None:
         """Serve host health briefing snapshot (Bearer auth required)."""
