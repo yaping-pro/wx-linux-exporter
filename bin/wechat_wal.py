@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import struct
 from typing import Callable
 
@@ -93,3 +95,40 @@ def merge_into(db_bytes: bytes, wal: bytes,
         if len(out) >= 32:
             out[28:32] = struct.pack(">I", final_pages)
     return bytes(out), {"frames": len(frames), "patched_pages": len(frames), "final_pages": final_pages}
+
+
+def merge_into_file(db_path: Path | str, wal: bytes,
+                    decrypt_page: Callable[[bytes, int], bytes] | None = None,
+                    page_size: int = _PAGE_SIZE) -> dict:
+    """Stream-patch committed WAL frames directly onto a writable DB file.
+
+    Avoids loading the entire database into memory (safe for multi-GB shards).
+    Callers should run this on a private staging copy before atomic publish.
+    Returns {frames, patched_pages, final_pages}.
+    """
+    frames, final_pages = parse_committed_frames(wal, page_size)
+    if not frames and final_pages is None:
+        return {"frames": 0, "patched_pages": 0, "final_pages": None}
+
+    p = Path(db_path)
+    # Decrypt all committed frames first so a mid-frame failure never leaves partial writes.
+    decoded: list[tuple[int, bytes]] = []
+    for pgno, raw in frames:
+        plain = decrypt_page(raw, pgno) if decrypt_page else raw
+        if len(plain) != page_size:
+            raise WalFormatError(f"解密后页长度异常: {len(plain)}")
+        decoded.append((pgno, plain))
+
+    with p.open("r+b") as fh:
+        for pgno, plain in decoded:
+            fh.seek((pgno - 1) * page_size)
+            fh.write(plain)
+        if final_pages is not None:
+            want = final_pages * page_size
+            fh.truncate(want)
+            if want >= 32:
+                fh.seek(28)
+                fh.write(struct.pack(">I", final_pages))
+        fh.flush()
+        os.fsync(fh.fileno())
+    return {"frames": len(decoded), "patched_pages": len(decoded), "final_pages": final_pages}

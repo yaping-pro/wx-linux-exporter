@@ -111,7 +111,7 @@ class WechatLoginGuardUnitTest(unittest.TestCase):
 
     def test_service_runs_as_the_xvfb_owner_one_shot(self) -> None:
         values = self.values(self.SERVICE)
-        self.assertEqual(values.get("User"), "steven")
+        self.assertEqual(values.get("User"), "__WXUSER__")
         self.assertEqual(values.get("Type"), "oneshot")
         self.assertEqual(values.get("ExecStart"), "/usr/local/bin/wechat-login-guard")
         self.assertEqual(values.get("Environment"), "DISPLAY=:99")
