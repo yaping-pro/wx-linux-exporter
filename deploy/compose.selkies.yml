@@ -1,0 +1,38 @@
+# Optional WeChat Linux client runtime (Selkies WebRTC + Pelorus AT-SPI API).
+# Layered on top of the root docker-compose.yml without altering the read-only
+# api/worker security posture:
+#
+#   docker compose -f docker-compose.yml -f deploy/compose.selkies.yml --profile api --profile client up -d
+#
+# Security defaults:
+# - Ports 3000/3001 bind ONLY to 127.0.0.1 (access via Tailscale / SSH tunnel / reverse proxy).
+# - Password must be provided explicitly via SELKIES_PASSWORD.
+# - No CAP_SYS_PTRACE is granted to long-running containers; extract WCDB keys on-demand.
+
+services:
+  wechat-selkies:
+    image: ${SELKIES_IMAGE:-ghcr.io/nickrunning/wechat-selkies:minimal}
+    container_name: wx-selkies-client
+    profiles:
+      - client
+    restart: unless-stopped
+    shm_size: "${SHM_SIZE:-1gb}"
+    ports:
+      - "127.0.0.1:${SELKIES_HTTP_PORT:-3000}:3000"
+      - "127.0.0.1:${SELKIES_HTTPS_PORT:-3001}:3001"
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Asia/Shanghai}
+      - LC_ALL=${LC_ALL:-zh_CN.UTF-8}
+      - CUSTOM_USER=${SELKIES_USER:-abc}
+      - PASSWORD=${SELKIES_PASSWORD:?SELKIES_PASSWORD must be explicitly set}
+      - AUTO_START_WECHAT=${AUTO_START_WECHAT:-true}
+      - AUTO_START_QQ=false
+      - ENABLE_WECHAT_AUTO_LOGIN=${ENABLE_WECHAT_AUTO_LOGIN:-false}
+      - SELKIES_PELORUS=${SELKIES_PELORUS:-true}
+      - QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
+      # If behind a reverse proxy reporting "disallowed Origin", uncomment and set exact origins:
+      # - SELKIES_ALLOWED_ORIGINS=https://wechat.example.com
+    volumes:
+      - "${SELKIES_CONFIG_DIR:-${HOME}/.local/share/wechat-selkies/config}:/config"

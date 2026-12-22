@@ -52,3 +52,11 @@
 ### 3.3 技能安全与隐私约束 (Security Guardrails)
 - **零外部上传**：技能生成的任何图表或 HTML 页面**严禁**将用户的聊天记录或发言人信息回传至任何未经用户确认的第三方追踪服务。
 - **脱敏选项**：技能必须支持可选的 `--anonymize` 开关，在生成公开展示的图表时自动将发言人 `wxid` 与真实昵称替换为虚拟代号（如 `User-A`, `User-B`）。
+
+---
+
+## 4. 受控写通道扩展（Read/Write Separation，默认关闭）
+
+- **参考技能**：[`skills/wechat-operator/SKILL.md`](../skills/wechat-operator/SKILL.md)
+- **定位**：读操作继续 100% 走 `wx-linux-exporter` 只读快照 API / MCP；受控写操作（打开会话、起草、按确认发送）通过默认关闭的 Pelorus 工具（`bin/wechat_mcp.py --enable-pelorus-write`）对接 `wechat-selkies` 的 `/api/pelorus/`。
+- **硬门禁**：默认不暴露写工具；按 `Return`/`Enter` 发送强制要求 `confirm_send=true`；凭据仅从环境变量读取，严禁落盘或入日志。
