@@ -25,15 +25,31 @@
 
 ### 架构一览
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+  <img src="docs/assets/architecture-light.svg" alt="wx-linux-exporter Architecture" width="100%" />
+</picture>
+
+<details><summary>查看 Mermaid 源码</summary>
+
 ```mermaid
 flowchart LR
-  WX["Official Linux WeChat 4.x<br/>(Xvfb / Selkies)"] -->|read-only copy| DEC["Decrypt + WAL Merge<br/>+ HMAC Check"]
-  DEC -->|atomic os.replace| SNAP[("Immutable Snapshot<br/>current/")]
-  SNAP --> API["Read-only HTTP API<br/>(Bearer Auth :8765)"]
-  SNAP --> MCP["Stdio MCP Server<br/>(10 read-only tools)"]
-  API --> WH["Webhook / Digest<br/>(Feishu · Dify · RAG)"]
-  MCP --> AGENT["Claude Code · Cursor<br/>Codex · OpenClaw"]
+  subgraph Main["Main Account (Read-Only)"]
+    WX(["Linux WeChat 4.x"]) -->|read-only copy| DEC["Decrypt + WAL"]
+    DEC -->|atomic swap| SNAP[("Snapshot")]
+  end
+  subgraph Serve["Export & AI Layer"]
+    SNAP --> API["HTTP API :8765"]
+    SNAP --> MCP["MCP Server (10)"]
+    API --> WH["Webhook / RAG"]
+    MCP --> AGENT["AI Agents"]
+  end
+  subgraph Alt["Optional Bot ID"]
+    BOT(["agent-wechat"]) -.->|isolated| AGENT
+  end
 ```
+
+</details>
 
 ### 30 秒免微信体验（Offline Fixture Demo）
 
