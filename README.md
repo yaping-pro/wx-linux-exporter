@@ -21,7 +21,8 @@
 | 非官方协议客户端（如 `agent-wechat`） | 较高（协议风控） | 否 | 完整客户端 / 主动收发 / 语音通话 | 小号 / Bot / 测试号 |
 | GUI RPA / 屏幕点击脚本 | 中低（易脆弱） | 是 | 模拟点击、脆弱易随升级失效 | 临时自动化 |
 
-> 需要**同时**拥有“大号安全归档”与“小号主动发消息”？详见风险分层双通道架构：[`docs/AGENT_WECHAT_INTEROP.md`](docs/AGENT_WECHAT_INTEROP.md)。
+> 需要**同时**拥有“大号安全归档”与“小号主动发消息”？详见风险分层双通道架构：[`docs/AGENT_WECHAT_INTEROP.md`](docs/AGENT_WECHAT_INTEROP.md)。  
+> 想要**漂亮的离线 HTML 气泡 / 年报 / Excel 导出**？本仓库专注 Linux 无头常驻与 AI/MCP 供数（MIT，不做大而全 GUI），你可以直接把本仓库产出的 `decrypted/current/` 快照目录交给 [`mofan6/Moect`](https://github.com/mofan6/Moect)（GPL-3.0）Linux 版打开浏览与导出。
 
 ### 架构一览
 
@@ -335,7 +336,7 @@ curl -s http://127.0.0.1:8765/health
 - **Diagnostics & storage audit (read-only)**: `bin/wx_doctor.py` and `bin/wx_storage_audit.py` (hardlink-deduplicated, never deletes files), exposed via Bearer-authenticated `GET /api/wechat/status` and `GET /api/wechat/storage`.
 - **WeChat 4.x extras (schema-adaptive, probe-verified on Linux 4.x)**: favorites (`fav_db_item`), group announcements (`chat_room_info_detail`), and Moments notifications (`SnsMessage_tmp3`) via `bin/wx_extras.py`, `bin/wx_schema_probe.py` (metadata-only), and Bearer-authenticated `/api/wechat/{favorites,announcements,sns/notifications}`.
 - **Read-only stdio MCP server (`bin/wechat_mcp.py`)**: pure stdlib, exposing **10 bounded read-only tools** (`get_status`, `list_conversations`, `read_messages`, `search_messages` with optional `chat_id`, `list_contacts`, `search_sns`, `list_favorites`, `list_group_announcements`, `list_sns_notifications`, `get_storage_summary`) with `allow_chats` isolation, noisy-group filtering, and untrusted-data prompt-injection notices.
-- **Dual-channel interop**: see [`docs/AGENT_WECHAT_INTEROP.md`](docs/AGENT_WECHAT_INTEROP.md) for safely pairing a read-only main account (`wx-linux-exporter`) with an optional secondary/bot account (`thisnick/agent-wechat`).
+- **Dual-channel & viewer interop**: see [`docs/AGENT_WECHAT_INTEROP.md`](docs/AGENT_WECHAT_INTEROP.md) for safely pairing a read-only main account (`wx-linux-exporter`) with an optional secondary/bot account (`thisnick/agent-wechat`). For rich offline HTML chat bubbles, annual reports, or Excel exports, open this repo's `decrypted/current/` snapshot directly in [`mofan6/Moect`](https://github.com/mofan6/Moect) (GPL-3.0) for Linux.
 
 ### 🤝 Sibling Projects
 - **[`yaping-pro/wx-tablet-mode`](https://github.com/yaping-pro/wx-tablet-mode)** (GPL-3.0) — WeChat Android Tablet-mode login & disguise hook.
