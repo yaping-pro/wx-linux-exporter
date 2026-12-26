@@ -60,3 +60,7 @@
 - **参考技能**：[`skills/wechat-operator/SKILL.md`](../skills/wechat-operator/SKILL.md)
 - **定位**：读操作继续 100% 走 `wx-linux-exporter` 只读快照 API / MCP；受控写操作（打开会话、起草、按确认发送）通过默认关闭的 Pelorus 工具（`bin/wechat_mcp.py --enable-pelorus-write`）对接 `wechat-selkies` 的 `/api/pelorus/`。
 - **硬门禁**：默认不暴露写工具；按 `Return`/`Enter` 发送强制要求 `confirm_send=true`；凭据仅从环境变量读取，严禁落盘或入日志。
+
+## 5. 与 `thisnick/agent-wechat` 的分层协作
+
+详见 [`docs/AGENT_WECHAT_INTEROP.md`](./AGENT_WECHAT_INTEROP.md)：主力大号保持 `wx-linux-exporter` 只读官方解密；如需主动发消息，建议用独立小号对接 `agent-wechat` HTTP API，并保持工具级非信任数据标注与 allowlist 隔离。

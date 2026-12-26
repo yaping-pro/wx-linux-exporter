@@ -1,14 +1,58 @@
 # WeChat Linux Exporter (`wx-linux-exporter`)
 
-> **Linux 原生微信数据库解密导出管道 + 个人 AI 助理 (muse.ai 风格) 归档服务**  
-> 专为 Linux 原生微信 4.x 设计的非侵入式只读解密、增量 WAL 合并与 HTTP/Webhook 导出管道。  
-> 👉 **快速上手**: [`docs/QUICKSTART.md`](docs/QUICKSTART.md) \| **安全与威胁模型**: [`SECURITY.md`](SECURITY.md) \| **隐私白皮书**: [`docs/PRIVACY.md`](docs/PRIVACY.md) \| **数据契约**: [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md)
+> **Safe, Read-Only Linux WeChat 4.x Decrypt, Archive & MCP Server for AI Agents**  
+> 专为 Linux 原生微信 4.x 设计的**非侵入式只读解密、WAL 合并、原子快照与 10 工具 stdio MCP 服务**（面向 `MCP · RAG · Personal AI Memory · Self-hosted`）。  
+> **不伪造协议、不发包、不改原库**——适合主力大号的长期个人知识库归档。  
+> 👉 **快速上手**: [`docs/QUICKSTART.md`](docs/QUICKSTART.md) \| **MCP & Agent 接入**: [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) \| **安全与威胁模型**: [`SECURITY.md`](SECURITY.md) \| **数据契约**: [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/yaping-pro/wx-linux-exporter?color=brightgreen)](https://github.com/yaping-pro/wx-linux-exporter/releases/latest)
 [![CI & Release](https://github.com/yaping-pro/wx-linux-exporter/actions/workflows/ci.yml/badge.svg)](https://github.com/yaping-pro/wx-linux-exporter/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 
 [中文](#中文) | [English](#english)
+
+---
+
+### 为什么选 `wx-linux-exporter`？
+
+| 方案路线 | 封号风险 | 依赖官方客户端 | 能力定位 | 适用账号 |
+| :--- | :---: | :---: | :--- | :--- |
+| **`wx-linux-exporter`（本项目）** | **极低（只读解密）** | 是（Linux 4.x） | 归档 / 搜索 / 媒体富化 / HTTP API / **MCP** | **主力大号长期记忆** |
+| 非官方协议客户端（如 `agent-wechat`） | 较高（协议风控） | 否 | 完整客户端 / 主动收发 / 语音通话 | 小号 / Bot / 测试号 |
+| GUI RPA / 屏幕点击脚本 | 中低（易脆弱） | 是 | 模拟点击、脆弱易随升级失效 | 临时自动化 |
+
+> 需要**同时**拥有“大号安全归档”与“小号主动发消息”？详见风险分层双通道架构：[`docs/AGENT_WECHAT_INTEROP.md`](docs/AGENT_WECHAT_INTEROP.md)。
+
+### 架构一览
+
+```mermaid
+flowchart LR
+  WX["Official Linux WeChat 4.x<br/>(Xvfb / Selkies)"] -->|read-only copy| DEC["Decrypt + WAL Merge<br/>+ HMAC Check"]
+  DEC -->|atomic os.replace| SNAP[("Immutable Snapshot<br/>current/")]
+  SNAP --> API["Read-only HTTP API<br/>(Bearer Auth :8765)"]
+  SNAP --> MCP["Stdio MCP Server<br/>(10 read-only tools)"]
+  API --> WH["Webhook / Digest<br/>(Feishu · Dify · RAG)"]
+  MCP --> AGENT["Claude Code · Cursor<br/>Codex · OpenClaw"]
+```
+
+### 30 秒免微信体验（Offline Fixture Demo）
+
+无需登录微信或准备真实数据库，克隆仓库后即可用合成数据启动完整的 10 工具 MCP 服务：
+
+```bash
+git clone https://github.com/yaping-pro/wx-linux-exporter.git && cd wx-linux-exporter
+pip3 install pycryptodome zstandard
+python3 -c "
+import json, subprocess, sys, tempfile
+from pathlib import Path
+from tests.e2e.fixtures_builder import build_synthetic_vault
+with tempfile.TemporaryDirectory() as d:
+    vault = build_synthetic_vault(Path(d), include_packed_info_data=True).vault_dir / 'decrypted' / 'current'
+    req = json.dumps({'jsonrpc':'2.0','id':1,'method':'tools/list'}) + '\n'
+    out = subprocess.check_output([sys.executable, 'bin/wechat_mcp.py', '--vault-dir', str(vault)], input=req, text=True)
+    print('MCP tools:', [t['name'] for t in json.loads(out)['result']['tools']])
+"
+```
 
 ---
 
@@ -211,7 +255,7 @@ curl -s http://127.0.0.1:8765/health
 通过仓库自带的客户端脚本与 stdio MCP 服务，可轻松将解密流接入下游消费系统：
 - **Muse 早报模式**：`python3 clients/fetch_export.py`（基于游标单调推进，提取最新未读聊天生成早报）。
 - **Webhook 模式**：`python3 clients/assistant_webhook.py`（将增量快照推送到飞书、Dify 或自定义 Webhook 端点）。
-- **只读 stdio MCP 服务**（纯标准库，`bin/wechat_mcp.py`）：内置 7 个只读工具——`get_status`、`list_conversations`、`read_messages`、`search_messages`（有界跨会话搜索）、`list_contacts`、`search_sns`、`get_storage_summary`，默认支持 `allow_chats` 白名单与噪音群过滤。
+- **只读 stdio MCP 服务**（纯标准库，`bin/wechat_mcp.py`）：内置 **10 个只读工具**——`get_status`、`list_conversations`、`read_messages`、`search_messages`（支持可选 `chat_id` 收敛搜索）、`list_contacts`、`search_sns`、`list_favorites`、`list_group_announcements`、`list_sns_notifications`、`get_storage_summary`，默认开启 `allow_chats` 白名单隔离、噪音群过滤与非信任数据（prompt-injection）防护声明。
 
 ### 🔎 扩展只读 API 与诊断工具（均需 Bearer 鉴权）
 
@@ -274,7 +318,8 @@ curl -s http://127.0.0.1:8765/health
 - **Streaming WAL & SQLCipher 4 HMAC verification**: `bin/wechat_wal.py` (`merge_into_file`) and `bin/wechat_publish.py` (`--hmac {off,warn,strict}`, default `warn`).
 - **Diagnostics & storage audit (read-only)**: `bin/wx_doctor.py` and `bin/wx_storage_audit.py` (hardlink-deduplicated, never deletes files), exposed via Bearer-authenticated `GET /api/wechat/status` and `GET /api/wechat/storage`.
 - **WeChat 4.x extras (schema-adaptive, probe-verified on Linux 4.x)**: favorites (`fav_db_item`), group announcements (`chat_room_info_detail`), and Moments notifications (`SnsMessage_tmp3`) via `bin/wx_extras.py`, `bin/wx_schema_probe.py` (metadata-only), and Bearer-authenticated `/api/wechat/{favorites,announcements,sns/notifications}`.
-- **Read-only stdio MCP server**: `bin/wechat_mcp.py` now exposes 7 bounded tools (`get_status`, `list_conversations`, `read_messages`, `search_messages`, `list_contacts`, `search_sns`, `get_storage_summary`).
+- **Read-only stdio MCP server (`bin/wechat_mcp.py`)**: pure stdlib, exposing **10 bounded read-only tools** (`get_status`, `list_conversations`, `read_messages`, `search_messages` with optional `chat_id`, `list_contacts`, `search_sns`, `list_favorites`, `list_group_announcements`, `list_sns_notifications`, `get_storage_summary`) with `allow_chats` isolation, noisy-group filtering, and untrusted-data prompt-injection notices.
+- **Dual-channel interop**: see [`docs/AGENT_WECHAT_INTEROP.md`](docs/AGENT_WECHAT_INTEROP.md) for safely pairing a read-only main account (`wx-linux-exporter`) with an optional secondary/bot account (`thisnick/agent-wechat`).
 
 ### 🤝 Sibling Projects
 - **[`yaping-pro/wx-tablet-mode`](https://github.com/yaping-pro/wx-tablet-mode)** (GPL-3.0) — WeChat Android Tablet-mode login & disguise hook.

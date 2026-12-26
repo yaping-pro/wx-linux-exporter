@@ -142,6 +142,9 @@ class TestWeChatMCPE2E(unittest.TestCase):
                 "get_status",
                 "list_contacts",
                 "search_messages",
+                "list_favorites",
+                "list_group_announcements",
+                "list_sns_notifications",
                 "get_storage_summary",
             },
         )
@@ -402,6 +405,130 @@ class TestWeChatMCPE2E(unittest.TestCase):
         storage_data = json.loads(by_id[5]["result"]["content"][0]["text"])
         self.assertTrue(storage_data["ok"])
         self.assertGreater(storage_data["unique_bytes"], 0)
+
+    def test_05_untrusted_notice_chat_scoped_search_and_extras(self):
+        # Populate synthetic favorites & group announcement tables for read-only MCP parity
+        fav_dir = self.decrypted_dir / "favorite"
+        fav_dir.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(fav_dir / "favorite.db")) as con:
+            con.execute(
+                "CREATE TABLE fav_db_item ("
+                "local_id INTEGER PRIMARY KEY, type INTEGER, update_time INTEGER, xml TEXT, fromusr TEXT)"
+            )
+            con.execute(
+                "INSERT INTO fav_db_item VALUES (?, ?, ?, ?, ?)",
+                (
+                    1,
+                    1,
+                    1761500000,
+                    "<favitem><desc>Architecture checklist note</desc></favitem>",
+                    SYNTH_CHAT,
+                ),
+            )
+            con.commit()
+
+        contact_db = self.decrypted_dir / "contact" / "contact.db"
+        with sqlite3.connect(str(contact_db)) as con:
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS chat_room_info_detail ("
+                "username_ TEXT PRIMARY KEY, announcement_ TEXT, "
+                "announcement_editor_ TEXT, announcement_publish_time_ INTEGER)"
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO chat_room_info_detail VALUES (?, ?, ?, ?)",
+                ("allowed@chatroom", "Welcome to allowed room", "admin", 1761500100),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO chat_room_info_detail VALUES (?, ?, ?, ?)",
+                ("blocked@chatroom", "Secret blocked room notice", "admin", 1761500200),
+            )
+            con.commit()
+
+        resps = self._run_mcp_session(
+            [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_messages",
+                        "arguments": {
+                            "query": "hello",
+                            "chat_id": SYNTH_CHAT,
+                            "start": "2020-01-01T00:00:00+08:00",
+                            "limit": 5,
+                        },
+                    },
+                }),
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_messages",
+                        "arguments": {
+                            "query": "hello",
+                            "chat_id": BLOCKED_CHAT,
+                        },
+                    },
+                }),
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "list_favorites", "arguments": {"query": "checklist"}},
+                }),
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "list_group_announcements", "arguments": {}},
+                }),
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "list_sns_notifications", "arguments": {"limit": 5}},
+                }),
+            ],
+            extra_args=["--allow-chat", SYNTH_CHAT, "--allow-chat", "allowed@chatroom"],
+        )
+        by_id = {r["id"]: r for r in resps}
+
+        tools_by_name = {t["name"]: t for t in by_id[1]["result"]["tools"]}
+        content_tools = (
+            "list_conversations",
+            "read_messages",
+            "search_sns",
+            "list_contacts",
+            "search_messages",
+            "list_favorites",
+            "list_group_announcements",
+            "list_sns_notifications",
+        )
+        for name in content_tools:
+            self.assertIn(name, tools_by_name)
+            self.assertIn("untrusted external data", tools_by_name[name]["description"].lower())
+
+        scoped_data = json.loads(by_id[2]["result"]["content"][0]["text"])
+        self.assertFalse(by_id[2]["result"]["isError"])
+        self.assertEqual(scoped_data["scanned_chats"], 1)
+        self.assertEqual(scoped_data["eligible_chats"], 1)
+
+        self.assertTrue(by_id[3]["result"]["isError"])
+
+        fav_data = json.loads(by_id[4]["result"]["content"][0]["text"])
+        self.assertTrue(fav_data["available"])
+        self.assertEqual(fav_data["count"], 1)
+        self.assertIn("checklist", fav_data["items"][0]["desc"].lower())
+
+        ann_data = json.loads(by_id[5]["result"]["content"][0]["text"])
+        self.assertTrue(ann_data["available"])
+        self.assertEqual([it["chat_id"] for it in ann_data["items"]], ["allowed@chatroom"])
+
+        sns_notif_data = json.loads(by_id[6]["result"]["content"][0]["text"])
+        self.assertIn("available", sns_notif_data)
 
 
 if __name__ == "__main__":
