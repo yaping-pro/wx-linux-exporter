@@ -9,7 +9,13 @@ User=__WXUSER__
 Environment=DISPLAY=:99
 Environment=XDG_CURRENT_DESKTOP=GNOME
 Environment=QT_QPA_PLATFORM=xcb
+Environment=QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
+Environment=ENABLE_WECHAT_AUTO_LOGIN=false
+Environment=AUTO_LOGIN_DELAY=3
 ExecStart=/opt/wechat/wechat
+# Opt-in AT-SPI login helper (NO-OP unless ENABLE_WECHAT_AUTO_LOGIN=true via systemd drop-in).
+# Leading '-' ensures a missing AT-SPI dependency can never fail the WeChat client unit.
+ExecStartPost=-/usr/bin/python3 __WXHOME__/.local/share/wechat-vault/bin/wechat_auto_login.py $MAINPID
 Restart=on-failure
 RestartSec=10
 

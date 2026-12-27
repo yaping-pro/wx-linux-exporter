@@ -77,7 +77,7 @@ class SyncKeyToolTests(unittest.TestCase):
         (self.db_dir / "message" / "message_0.db").write_bytes(b"x")
 
         write_exe(self.bin / "pgrep", "#!/bin/sh\nexit 0\n")
-        write_exe(self.bin / "sudo", '#!/bin/sh\nexec "$@"\n')
+        write_exe(self.bin / "sudo", '#!/bin/sh\n[ "$1" = "-n" ] && shift\nexec "$@"\n')
         write_exe(self.bin / "python3", f'#!/bin/sh\necho "$@" >> "{self.home}/python3.calls"\nexit 0\n')
 
     def tearDown(self):

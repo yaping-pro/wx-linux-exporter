@@ -130,7 +130,7 @@ def main(config_path=None):
             count = db.execute(
                 f"SELECT COUNT(*) FROM [{t}] WHERE create_time > ?", (week_ago,)
             ).fetchone()[0]
-        except:
+        except sqlite3.Error:
             count = 0
 
         entry = {"name": display, "id": uname, "msg_count_7d": count}

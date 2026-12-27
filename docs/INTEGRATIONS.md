@@ -494,3 +494,35 @@ media=all (image + video)      | 142.10 KB        | 3.14x
 3. **安全白名单与未下载状态排障指引**：
 - **白名单机制（`chat_allowlist`）**：媒体富化严格受 `media_policy.json` 白名单约束。非白名单群聊（如读书会、普通社群）默认不解密原图、不注入 `media`，作为隐私与算力护栏（在 Muse 端表现为 `payload_stats.media_included == 0`，此为预期设计）；
 - **客户端未下载（`missing_source`）**：若微信客户端仅接收到缩略图未落盘全量原图，消息中 `note` 标记为 `图片（未下载）`，需在客户端触发查看即可在下个周期补齐。
+
+---
+
+## 6. 方案五：MCP / AI Agent 即插即用接入（Claude Code / Cursor / Codex / OpenClaw）
+
+`bin/wechat_mcp.py` 是纯标准库实现的 **stdio MCP server**（默认只读、无需启动额外 HTTP 服务），内置 10 个只读工具：
+`get_status`、`list_conversations`、`read_messages`、`search_messages`（支持可选 `chat_id`）、`list_contacts`、`search_sns`、`list_favorites`、`list_group_announcements`、`list_sns_notifications`、`get_storage_summary`。
+
+### 6.1 通用 `mcp.json` 配置（Claude Code / Cursor / Codex 等）
+
+```json
+{
+  "mcpServers": {
+    "wx-linux-exporter": {
+      "command": "python3",
+      "args": [
+        "/path/to/wx-linux-exporter/bin/wechat_mcp.py",
+        "--vault-dir",
+        "/home/youruser/.local/share/wechat-vault/decrypted/current"
+      ],
+      "env": {
+        "WX_MCP_ALLOW_CHATS": "wxid_example,123456@chatroom"
+      }
+    }
+  }
+}
+```
+
+### 6.2 OpenClaw 与风险分层双通道
+
+- **安全建议**：始终优先使用 `WX_MCP_ALLOW_CHATS` 或 `--allow-chat` 限定可读会话范围；所有返回正文/昵称/公告的工具均已标注非信任外部数据警示，防止聊天内容触发 Prompt Injection。
+- **需要主动发消息时**：参考 [`docs/AGENT_WECHAT_INTEROP.md`](./AGENT_WECHAT_INTEROP.md) 采用双账号隔离（主力大号保持本仓库只读归档，独立小号可选对接 `thisnick/agent-wechat` 的 HTTP API）。

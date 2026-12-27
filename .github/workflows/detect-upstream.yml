@@ -1,0 +1,39 @@
+name: Detect Upstream WeChat Updates
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 */6 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: detect-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect-wechat-updates:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Test upstream detection script
+        run: python3 -m unittest tests/test_detect_upstream.py -v
+
+      - name: Detect upstream WeChat package changes
+        id: detect
+        run: bash .github/scripts/detect-upstream.sh
+
+      - name: Commit and push updated version state
+        if: steps.detect.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add versions/upstream.env
+          git commit -m "chore: update upstream WeChat package state (${{ steps.detect.outputs.wechat_amd64_version }})"
+          git push

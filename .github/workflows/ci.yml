@@ -30,9 +30,9 @@ jobs:
         run: |
           python -m py_compile bin/*.py clients/*.py
 
-      - name: Lint with flake8 (syntax errors)
+      - name: Lint with flake8 (syntax & hygiene)
         run: |
-          flake8 bin/ clients/ --count --select=E9,F63,F7,F82 --show-source --statistics
+          flake8 bin/ clients/ --count --select=E9,F63,F7,F82,F401,F841,F541,E722,F811 --show-source --statistics
 
       - name: Validate JSON schemas
         run: |
@@ -40,7 +40,7 @@ jobs:
 
       - name: Check shell scripts syntax
         run: |
-          bash -n bin/*.sh scripts/*.sh deploy/host/* deploy/device/*
+          bash -n bin/*.sh scripts/*.sh deploy/install-systemd.sh deploy/host/* deploy/device/*
 
       - name: Assistant webhook field-mapping regression test
         run: |

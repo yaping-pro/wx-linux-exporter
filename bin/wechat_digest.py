@@ -123,11 +123,11 @@ def decode_content(content):
         if content[:4] == ZSTD_MAGIC:
             try:
                 content = _zstd_decompressor.decompress(content, max_output_size=100000)
-            except:
+            except Exception:
                 return "[压缩消息]"
         try:
             content = content.decode("utf-8", errors="replace")
-        except:
+        except (UnicodeDecodeError, AttributeError):
             return "[二进制内容]"
     if not content or len(content.strip()) == 0:
         return None
@@ -163,7 +163,7 @@ def collect_messages(db, contacts, hash_map, since_ts=None, start_ts=None, end_t
                     f"SELECT create_time, local_type, message_content, source FROM [{t}] WHERE create_time BETWEEN ? AND ? ORDER BY create_time",
                     (start_ts, end_ts)
                 ).fetchall()
-        except:
+        except sqlite3.Error:
             continue
 
         if not rows:
@@ -251,7 +251,7 @@ def list_all_chats(config):
             count = db.execute(
                 f"SELECT COUNT(*) FROM [{t}] WHERE create_time > ?", (week_ago,)
             ).fetchone()[0]
-        except:
+        except sqlite3.Error:
             count = 0
 
         entry = {"name": display, "id": uname, "msg_count_7d": count}
@@ -313,21 +313,21 @@ def generate_report(chat_stats, config, target_date=None):
 
     total_msgs = sum(v["text_count"] for v in chat_stats.values())
     total_chats = len(chat_stats)
-    report += f"## 概览\n\n"
-    report += f"| 指标 | 数值 |\n|---|---|\n"
+    report += "## 概览\n\n"
+    report += "| 指标 | 数值 |\n|---|---|\n"
     report += f"| 活跃会话数 | {total_chats} |\n"
     report += f"| 文字消息总数 | {total_msgs} |\n\n"
 
     sorted_chats = sorted(chat_stats.items(), key=lambda x: x[1]["text_count"], reverse=True)
 
-    report += f"## 活跃排行\n\n"
+    report += "## 活跃排行\n\n"
     for i, (uname, data) in enumerate(sorted_chats[:15]):
         is_group = data.get("is_group", "@chatroom" in uname)
         icon = "👥" if is_group else "👤"
         report += f"{i+1}. {icon} **{data['display']}** — {data['text_count']}条消息\n"
     report += "\n"
 
-    report += f"## 聊天详情\n\n"
+    report += "## 聊天详情\n\n"
     for uname, data in sorted_chats:
         report += f"### {data['display']} ({data['text_count']}条)\n\n"
         for msg in data["messages"]:

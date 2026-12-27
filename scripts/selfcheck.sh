@@ -41,9 +41,11 @@ if command -v python3 >/dev/null 2>&1 && [[ -f "$API_BIN" ]]; then
     SMOKE_PORT=18765
     SMOKE_TOKEN=$(openssl rand -hex 32 2>/dev/null || echo "selfcheck-insecure-token-not-openssl")
     SMOKE_HOST=127.0.0.1
+    SMOKE_LOG="$(mktemp -t wx_export_selfcheck.XXXXXX.log)"
+    trap 'rm -f "$SMOKE_LOG"' EXIT
     # Start the API on a scratch loopback port WITH a token.
     python3 "$API_BIN" --host "$SMOKE_HOST" --port "$SMOKE_PORT" --token "$SMOKE_TOKEN" \
-        --vault-dir "$VAULT_ROOT/decrypted/current" >/tmp/wx_export_selfcheck.log 2>&1 &
+        --vault-dir "$VAULT_ROOT/decrypted/current" >"$SMOKE_LOG" 2>&1 &
     SMOKE_PID=$!
     # Wait for the server to come up (max ~5s).
     for _ in $(seq 1 50); do
@@ -64,7 +66,8 @@ if command -v python3 >/dev/null 2>&1 && [[ -f "$API_BIN" ]]; then
         echo "  [OK] /health unauthenticated=200, export without token=401, export with token=200"
     else
         echo "  [FAIL] Smoke mismatch: health_noauth=$HEALTH_NOAUTH export_noauth=$EXPORT_NOAUTH export_token=$EXPORT_WITH_TOKEN"
-        echo "  [FAIL] Server log:"; tail -n 20 /tmp/wx_export_selfcheck.log
+        echo "  [FAIL] Server log:"; tail -n 20 "$SMOKE_LOG"
+        exit 1
     fi
 else
     echo "  [INFO] python3 or api binary not available; skipping service smoke test"

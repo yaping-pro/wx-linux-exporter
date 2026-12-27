@@ -196,3 +196,28 @@ INSTALL_OCR=1 docker compose --profile api up -d --build
 ### 3. 数据为空或提示路径不存在
 - **原因**：宿主机路径映射未对齐或未声明。
 - **解决**：默认挂载 `${WECHAT_VAULT_HOST_DIR:-${HOME}/.local/share/wechat-vault}`。确保宿主机目录结构包含 `decrypted/current/`，或显式设置 `WECHAT_VAULT_HOST_DIR` 环境变量指向真实路径（Worker 服务强制要求显式提供环境变量）。
+
+---
+
+## 可选叠加：VPS 全栈微信客户端 (`deploy/compose.selkies.yml`)
+
+若需要在 VPS / 无头主机上同时运行微信 Linux 客户端（WebRTC 浏览器访问 + 可选 Pelorus API），可在根目录 `docker-compose.yml` 之上叠加 [`deploy/compose.selkies.yml`](../deploy/compose.selkies.yml)，不影响原有 `api` / `worker` 的只读与非 root 约束：
+
+```bash
+export WECHAT_TOKEN=$(openssl rand -hex 32)
+export SELKIES_PASSWORD=$(openssl rand -hex 24)
+export PUID=$(id -u)
+export PGID=$(id -g)
+
+# 仅做配置校验
+docker compose -f docker-compose.yml -f deploy/compose.selkies.yml --profile api --profile client config -q
+
+# 启动（3000/3001 仅绑定 127.0.0.1，请通过 Tailscale / SSH 隧道访问）
+docker compose -f docker-compose.yml -f deploy/compose.selkies.yml --profile api --profile client up -d
+```
+
+安全边界说明：
+- **禁止暴露公网**：`3000/3001` 默认强制绑定 `127.0.0.1`，且 `/api/pelorus/` 与 Web 桌面共用 `CUSTOM_USER` / `PASSWORD`。
+- **不给常驻容器 `CAP_SYS_PTRACE`**：WCDB 密钥提取应在首次登录或换号时按需执行并缓存至 `keys/all_keys.json`。
+- **不递归 `chown` 挂载卷**：沿用原容器 `PUID`/`PGID`，避免破坏既有数据目录权限。
+- **读写分离**：全量历史检索走 `wx-exporter-api` / `wechat_mcp.py`；仅在显式开启 `--enable-pelorus-write` 时允许 Agent 调用 `/api/pelorus/`，详见 [`skills/wechat-operator/SKILL.md`](../skills/wechat-operator/SKILL.md)。

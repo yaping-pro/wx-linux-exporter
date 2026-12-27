@@ -6,6 +6,15 @@ After=wechat-runner.service
 Type=oneshot
 User=__WXUSER__
 ExecStart=__WXHOME__/.local/share/wechat-vault/bin/wechat-sync.sh
+# NOTE: do NOT set NoNewPrivileges=yes here — wechat-sync.sh runs `sudo -n`
+# for key extraction.
+PrivateTmp=yes
+MemoryMax=2G
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=300
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
