@@ -1,9 +1,13 @@
 # WeChat Linux Exporter (`wx-linux-exporter`)
 
-> **Safe, Read-Only Linux WeChat 4.x Decrypt, Archive & MCP Server for AI Agents**  
-> 专为 Linux 原生微信 4.x 设计的**非侵入式只读解密、WAL 合并、原子快照与 10 工具 stdio MCP 服务**（面向 `MCP · RAG · Personal AI Memory · Self-hosted`）。  
-> **不伪造协议、不发包、不改原库**——适合主力大号的长期个人知识库归档。  
-> 👉 **快速上手**: [`docs/QUICKSTART.md`](docs/QUICKSTART.md) \| **MCP & Agent 接入**: [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) \| **安全与威胁模型**: [`SECURITY.md`](SECURITY.md) \| **数据契约**: [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md)
+> **每天几千条微信消息，真正需要你处理的可能只有十几条。**  
+> **Safe, Read-Only Linux WeChat 4.x Decrypt, Archive & 10-Tool MCP Server for AI Agents** (`MCP · RAG · Personal AI Memory · Self-hosted`).
+>
+> **不伪造协议、不发包、不改原库**——保留官方 Linux 微信 4.x，只读拷贝 WCDB + WAL 合并解密，原子切快照给你的 AI 助理消费。  
+> **顺带一个天然优点**：Linux 微信本身没有支付、红包和转账——**AI 碰不到钱，从客户端层就把金融误操作风险挡在门外。**
+>
+> 👉 **快速上手**: [`docs/QUICKSTART.md`](docs/QUICKSTART.md) \| **MCP & Agent 接入**: [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) \| **双通道互操作**: [`docs/AGENT_WECHAT_INTEROP.md`](docs/AGENT_WECHAT_INTEROP.md) \| **安全与威胁模型**: [`SECURITY.md`](SECURITY.md)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/yaping-pro/wx-linux-exporter?color=brightgreen)](https://github.com/yaping-pro/wx-linux-exporter/releases/latest)
 [![CI & Release](https://github.com/yaping-pro/wx-linux-exporter/actions/workflows/ci.yml/badge.svg)](https://github.com/yaping-pro/wx-linux-exporter/actions/workflows/ci.yml)
@@ -13,16 +17,25 @@
 
 ---
 
+### 一眼看懂：它能帮你干什么？
+
+- **降噪与早报**：每 5 分钟增量解密最新聊天（含 WAL 未刷盘帧），让 AI 先替你读一遍群聊，提炼重点、待办和需要回复的人。
+- **即插即用 AI 工具面**：内置纯标准库 **10 工具 stdio MCP 服务**（会话/消息/单会话收敛检索/联系人/朋友圈/收藏/群公告/诊断/存储审计）+ Bearer 鉴权 HTTP API / Webhook。
+- **实测可靠，不是玩具**：提炼自家庭服务器连续稳定运行的生产流水线——**18,402** 张图片实测解密、**146/146** 视频明文提取、**194** 项单测与 **7/7** 语义变异拦截。
+- **克制、专注、不贪大**：MIT 协议、零前端构建、低配 Homelab 可常驻运行；需要**主动发消息**或**离线精装 HTML 气泡/年报/Excel**，直接对接生态互补项目即可（见下表）。
+
 ### 为什么选 `wx-linux-exporter`？
 
 | 方案路线 | 封号风险 | 依赖官方客户端 | 能力定位 | 适用账号 |
 | :--- | :---: | :---: | :--- | :--- |
-| **`wx-linux-exporter`（本项目）** | **极低（只读解密）** | 是（Linux 4.x） | 归档 / 搜索 / 媒体富化 / HTTP API / **MCP** | **主力大号长期记忆** |
+| **`wx-linux-exporter`（本项目）** | **极低（只读解密）** | 是（Linux 4.x） | 自动化归档 / 媒体富化 / HTTP API / **MCP** | **主力大号长期记忆** |
 | 非官方协议客户端（如 `agent-wechat`） | 较高（协议风控） | 否 | 完整客户端 / 主动收发 / 语音通话 | 小号 / Bot / 测试号 |
+| 桌面美化导出（如 `Moect`） | 极低（读已解密备份） | 否（读导出库） | 离线 HTML 气泡 / 年报 / Excel | 偶尔翻阅与纪念导出 |
 | GUI RPA / 屏幕点击脚本 | 中低（易脆弱） | 是 | 模拟点击、脆弱易随升级失效 | 临时自动化 |
 
-> 需要**同时**拥有“大号安全归档”与“小号主动发消息”？详见风险分层双通道架构：[`docs/AGENT_WECHAT_INTEROP.md`](docs/AGENT_WECHAT_INTEROP.md)。  
-> 想要**漂亮的离线 HTML 气泡 / 年报 / Excel 导出**？本仓库专注 Linux 无头常驻与 AI/MCP 供数（MIT，不做大而全 GUI），你可以直接把本仓库产出的 `decrypted/current/` 快照目录交给 [`mofan6/Moect`](https://github.com/mofan6/Moect)（GPL-3.0）Linux 版打开浏览与导出。
+> **生态互补（零代码负担）**：  
+> - 主力大号只读归档 + 小号主动发消息 → [`docs/AGENT_WECHAT_INTEROP.md`](docs/AGENT_WECHAT_INTEROP.md)  
+> - 把本仓库产出的 `decrypted/current/` 直接交给 [`mofan6/Moect`](https://github.com/mofan6/Moect)（GPL-3.0）Linux 版 → 离线 HTML 气泡、年报、Excel 导出
 
 ### 架构一览
 
